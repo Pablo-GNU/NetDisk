@@ -1,0 +1,13 @@
+[package]
+name = "netdisk-ssh"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+netdisk = { path = "../.." }
+zeroize = "1"
+futures-util = "0.3"
+russh = { version = "0.66.1", default-features = false, features = ["ring", "key-rsa", "key-ecdsa", "key-encryption", "cipher-aes-ctr", "cipher-aes-gcm"] }
+russh-sftp = "4"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time"] }

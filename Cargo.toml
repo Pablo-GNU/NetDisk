@@ -1,3 +1,8 @@
+[workspace]
+members = [".", "crates/ssh", "crates/drive", "crates/desktop"]
+default-members = [".", "crates/ssh", "crates/drive", "crates/desktop"]
+resolver = "3"
+
 [package]
 name = "netdisk"
 version = "0.1.0"
