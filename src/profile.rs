@@ -176,6 +176,9 @@ impl Store {
         mut disk: Profile,
         password: Option<&str>,
     ) -> Result<(), String> {
+        if password.is_some() && !matches!(disk.auth, Auth::Saved(_)) {
+            return Err("Solo se puede guardar contraseña con autenticación guardada.".into());
+        }
         let previous = match index {
             Some(i) => Some(self.profiles.get(i).ok_or("Disco inexistente.")?),
             None => None,
@@ -195,6 +198,7 @@ impl Store {
             }
         }
         disk.validate()?;
+        unique(&self.profiles, &disk, index)?;
         let new = disk.target();
         let mut next = self.profiles.clone();
         if let Some(i) = index {
@@ -245,6 +249,15 @@ fn unique(profiles: &[Profile], disk: &Profile, index: Option<usize>) -> Result<
         .any(|(i, p)| Some(i) != index && p.letter == disk.letter)
     {
         return Err("Esa letra ya está configurada en NetDisk.".into());
+    }
+    // Windows compares credential targets case-insensitively, so the revision alone must be unique.
+    if let Auth::Saved(id) = &disk.auth
+        && profiles
+            .iter()
+            .enumerate()
+            .any(|(i, p)| Some(i) != index && matches!(&p.auth, Auth::Saved(o) if o == id))
+    {
+        return Err("Esa contraseña guardada ya pertenece a otro disco.".into());
     }
     Ok(())
 }
