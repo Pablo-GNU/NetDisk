@@ -21,7 +21,7 @@ pub(crate) fn chunk_size(read: Option<u64>, write: Option<u64>, packet: Option<u
     if let Some(packet) = packet {
         size = size.min(packet.saturating_sub(1024));
     }
-    size.max(1024) as u32
+    size.max(1) as u32
 }
 
 /// Servers use signed 64-bit offsets: the whole range must fit.
@@ -333,6 +333,28 @@ mod tests {
         assert_eq!(chunk_size(Some(8192), None, None), 8192);
         assert_eq!(chunk_size(Some(1 << 20), Some(4096), None), 4096);
         assert_eq!(chunk_size(None, None, Some(32768)), 32768 - 1024);
-        assert_eq!(chunk_size(Some(1), None, None), 1024);
+        assert_eq!(chunk_size(Some(512), None, None), 512);
+    }
+
+    #[test]
+    fn advertised_limits_are_never_exceeded() {
+        for limit in [1u64, 512, 1023, 1024, 1025] {
+            for (read, write) in [
+                (Some(limit), None),
+                (None, Some(limit)),
+                (Some(limit), Some(limit)),
+            ] {
+                let size = u64::from(chunk_size(read, write, None));
+                assert!((1..=limit).contains(&size), "limit {limit}: {size}");
+            }
+        }
+        // A packet limit leaves room for the request header and never yields an empty chunk.
+        for packet in [0u64, 1, 1024, 1025, 2048] {
+            let size = chunk_size(None, None, Some(packet));
+            assert!(
+                size >= 1 && u64::from(size) <= packet.saturating_sub(1024).max(1),
+                "{packet}: {size}"
+            );
+        }
     }
 }

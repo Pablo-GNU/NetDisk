@@ -214,13 +214,17 @@ impl Drop for Session {
         let ssh = self.ssh.get_mut().unwrap_or_else(|e| e.into_inner()).take();
         // Blocking is only allowed outside the runtime's own threads.
         if tokio::runtime::Handle::try_current().is_err() {
-            let _ = rt.block_on(tokio::time::timeout(Duration::from_secs(2), async {
-                if let Some(ssh) = ssh {
-                    let _ = ssh
-                        .disconnect(russh::Disconnect::ByApplication, "", "es")
-                        .await;
-                }
-            }));
+            // The timer must be created inside the runtime, hence the async block.
+            let _ = rt.block_on(async {
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    if let Some(ssh) = ssh {
+                        let _ = ssh
+                            .disconnect(russh::Disconnect::ByApplication, "", "es")
+                            .await;
+                    }
+                })
+                .await;
+            });
         }
         rt.shutdown_background();
     }
@@ -390,9 +394,21 @@ impl Remote for SshRemote {
         let flags = open_flags(mode)?;
         let s = &self.0;
         s.run(async {
-            let real = s.resolve(path, true).await?;
-            if s.lstat(&real).await?.is_some_and(|a| a.is_dir()) {
-                return Err(error(io::ErrorKind::IsADirectory, "Es una carpeta."));
+            let exclusive = matches!(mode.disposition, remote::Disposition::CreateNew);
+            // Exclusive creation must not follow a link at the destination; the server's
+            // exclusive flag still guards against a file appearing after the check.
+            let real = s.resolve(path, !exclusive).await?;
+            match s.lstat(&real).await? {
+                Some(_) if exclusive => {
+                    return Err(error(
+                        io::ErrorKind::AlreadyExists,
+                        "Ya existe en el servidor.",
+                    ));
+                }
+                Some(a) if a.is_dir() => {
+                    return Err(error(io::ErrorKind::IsADirectory, "Es una carpeta."));
+                }
+                _ => {}
             }
             let handle = s
                 .sftp
@@ -713,5 +729,104 @@ mod tests {
         };
         assert_eq!(kind("a"), io::ErrorKind::InvalidInput);
         assert_eq!(kind("/"), io::ErrorKind::PermissionDenied);
+    }
+
+    fn synthetic_session(rt: Runtime, stream: tokio::io::DuplexStream) -> Session {
+        let sftp = rt.block_on(async { Arc::new(RawSftpSession::new(stream)) });
+        Session {
+            rt: Some(rt),
+            sftp,
+            root: "/srv".into(),
+            chunk: 1024,
+            posix_rename: false,
+            fsync: false,
+            statvfs: false,
+            ssh: Mutex::new(None),
+        }
+    }
+
+    #[test]
+    fn dropping_a_session_on_a_plain_thread_does_not_panic() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (client, _server) = tokio::io::duplex(1024);
+        let session = synthetic_session(rt, client);
+        std::thread::spawn(move || drop(session)).join().unwrap();
+    }
+
+    /// Fake SFTP server: answers init, and every `SSH_FXP_LSTAT` finds a regular file; request types are recorded.
+    fn serve_existing_file(
+        rt: &Runtime,
+        mut server: tokio::io::DuplexStream,
+    ) -> Arc<Mutex<Vec<u8>>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        rt.spawn(async move {
+            loop {
+                let mut len = [0u8; 4];
+                if server.read_exact(&mut len).await.is_err() {
+                    return;
+                }
+                let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+                if server.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                log.lock().unwrap().push(body[0]);
+                let reply = match body[0] {
+                    1 => vec![2, 0, 0, 0, 3], // SSH_FXP_VERSION 3
+                    _ => {
+                        let mut reply = vec![105u8]; // SSH_FXP_ATTRS
+                        reply.extend_from_slice(&body[1..5]);
+                        reply.extend_from_slice(&5u32.to_be_bytes()); // size + permissions
+                        reply.extend_from_slice(&7u64.to_be_bytes());
+                        reply.extend_from_slice(&0o100644u32.to_be_bytes());
+                        reply
+                    }
+                };
+                let mut packet = (reply.len() as u32).to_be_bytes().to_vec();
+                packet.extend(reply);
+                if !matches!(body[0], 1 | 7) || server.write_all(&packet).await.is_err() {
+                    return;
+                }
+            }
+        });
+        seen
+    }
+
+    #[test]
+    fn create_new_on_an_existing_file_is_already_exists_without_opening() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (client, server) = tokio::io::duplex(4096);
+        let seen = serve_existing_file(&rt, server);
+        let session = synthetic_session(rt, client);
+        session
+            .run(async { session.sftp.init().await.map(|_| ()).map_err(map_err) })
+            .unwrap();
+        let remote = SshRemote(Arc::new(session));
+        let mode = OpenMode {
+            write: true,
+            disposition: remote::Disposition::CreateNew,
+        };
+        let e = remote.open("/existing.txt", mode).err().expect("must fail");
+        assert_eq!(
+            e.kind(),
+            io::ErrorKind::AlreadyExists,
+            "{e}; requests {:?}",
+            seen.lock().unwrap()
+        );
+        assert_eq!(e.to_string(), "Ya existe en el servidor.");
+        assert!(
+            !seen.lock().unwrap().contains(&3),
+            "SSH_FXP_OPEN must not be sent"
+        );
+        assert!(seen.lock().unwrap().contains(&7));
     }
 }
