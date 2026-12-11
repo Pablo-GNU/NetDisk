@@ -1,1 +1,717 @@
 //! SFTP client, host-key trust and root translation for `netdisk::remote::Remote`.
+//!
+//! [`connect`] is synchronous and meant for a dedicated OS thread: it owns a Tokio runtime
+//! that the returned [`Remote`] and every open handle keep alive. The host key is checked
+//! against the pin file (by `host:port`) during key exchange, before any credential is sent.
+
+mod auth;
+mod map;
+mod trust;
+mod xfer;
+
+use std::future::Future;
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use netdisk::profile::Profile;
+use netdisk::remote::{self, DirEntry, Metadata, MountError, OpenMode, Remote, Space, check_path};
+use russh::client;
+use russh::keys::PrivateKeyWithHashAlg;
+use russh_sftp::client::error::Error as SftpError;
+use russh_sftp::client::rawsession::Limits;
+use russh_sftp::client::{Config as SftpConfig, RawSftpSession};
+use russh_sftp::protocol::{FileAttributes, SftpHandle, StatusCode};
+use tokio::runtime::Runtime;
+
+use auth::{Credentials, credentials};
+use map::{join_root, map_err, metadata, open_flags, parent_and_name, valid_name, within};
+use trust::{Verdict, Verifier, load_pins, pin_key};
+use xfer::{WINDOW, check_range, chunk_size, read_pipelined, write_pipelined};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+const REQUEST_TIMEOUT_SECS: u64 = 60;
+
+fn failed(text: impl Into<String>) -> MountError {
+    MountError::Failed(text.into())
+}
+
+fn error(kind: io::ErrorKind, text: &str) -> io::Error {
+    io::Error::new(kind, text.to_owned())
+}
+
+/// Opens an SSH session and its SFTP subsystem for `profile`.
+///
+/// `secret` is the password for `Auth::Saved`/`Auth::Ask` (the caller reads the saved one)
+/// or the optional passphrase of an `Auth::Key` file. An unpinned host key yields
+/// `MountError::Trust(fingerprint)` before authentication unless `accepted` equals that
+/// fingerprint exactly, in which case it is pinned in `hosts_file`. A changed key or an
+/// invalid pin file always fails.
+pub fn connect(
+    profile: &Profile,
+    secret: Option<&str>,
+    accepted: Option<&str>,
+    hosts_file: &Path,
+) -> Result<Arc<dyn Remote>, MountError> {
+    profile.validate().map_err(failed)?;
+    let creds = credentials(profile, secret).map_err(failed)?;
+    let key = pin_key(&profile.host, profile.port);
+    let pin = load_pins(hosts_file).map_err(failed)?.remove(&key);
+    let verdict = Arc::new(Mutex::new(None));
+    let verifier = Verifier {
+        key,
+        pin,
+        accepted: accepted.map(str::to_owned),
+        file: hosts_file.to_owned(),
+        verdict: verdict.clone(),
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("netdisk-ssh")
+        .enable_all()
+        .build()
+        .map_err(|e| failed(format!("No se pudo iniciar la conexión: {e}")))?;
+    match rt.block_on(open(profile, creds, verifier)) {
+        Ok(mut session) => {
+            session.rt = Some(rt);
+            Ok(Arc::new(SshRemote(Arc::new(session))))
+        }
+        Err(e) => {
+            rt.shutdown_background();
+            let verdict = verdict.lock().unwrap_or_else(|e| e.into_inner()).take();
+            Err(match verdict {
+                Some(Verdict::Unknown(fingerprint)) => MountError::Trust(fingerprint),
+                Some(Verdict::Changed) => failed(
+                    "La clave del servidor ha cambiado. Por seguridad no se conecta; \
+                     si el cambio es legítimo, elimina la clave guardada de ese servidor.",
+                ),
+                Some(Verdict::Failed(text)) => failed(text),
+                None => e,
+            })
+        }
+    }
+}
+
+async fn within_time<T>(
+    limit: Duration,
+    what: &str,
+    work: impl Future<Output = Result<T, russh::Error>>,
+) -> Result<T, MountError> {
+    match tokio::time::timeout(limit, work).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(e)) => Err(failed(format!("{what}: {e}"))),
+        Err(_) => Err(failed(format!("{what}: tiempo de espera agotado."))),
+    }
+}
+
+async fn open(
+    profile: &Profile,
+    creds: Credentials,
+    verifier: Verifier,
+) -> Result<Session, MountError> {
+    let config = client::Config {
+        window_size: 16 << 20,
+        keepalive_interval: Some(Duration::from_secs(30)),
+        nodelay: true,
+        ..Default::default()
+    };
+    let address = (profile.host.as_str(), profile.port);
+    let mut ssh = within_time(
+        CONNECT_TIMEOUT,
+        "No se pudo conectar con el servidor",
+        client::connect(Arc::new(config), address, verifier),
+    )
+    .await?;
+    let user = profile.user.clone();
+    let authenticated = within_time(AUTH_TIMEOUT, "No se pudo autenticar", async {
+        match creds {
+            Credentials::Password(password) => {
+                ssh.authenticate_password(user, password.as_str()).await
+            }
+            Credentials::Key(key) => {
+                let hash = ssh.best_supported_rsa_hash().await?.flatten();
+                ssh.authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
+                    .await
+            }
+        }
+    })
+    .await?;
+    if !authenticated.success() {
+        return Err(failed("El servidor rechazó el usuario o las credenciales."));
+    }
+    let subsystem = within_time(AUTH_TIMEOUT, "No se pudo abrir SFTP", async {
+        let channel = ssh.channel_open_session().await?;
+        channel.request_subsystem(true, "sftp").await?;
+        Ok(channel.into_stream())
+    })
+    .await?;
+    let sftp_config = SftpConfig {
+        request_timeout_secs: REQUEST_TIMEOUT_SECS,
+        ..Default::default()
+    };
+    let mut sftp = RawSftpSession::new_with_config(subsystem, sftp_config);
+    let sftp_failed = |e: SftpError| failed(format!("SFTP no respondió: {}", map_err(e)));
+    let version = sftp.init().await.map_err(sftp_failed)?;
+    let has = |name: &str, value: &str| version.extensions.get(name).is_some_and(|v| v == value);
+    let mut limits = Limits::default();
+    if has(russh_sftp::extensions::LIMITS, "1") {
+        limits = sftp.limits().await.map(Limits::from).map_err(sftp_failed)?;
+        sftp.set_limits(limits);
+    }
+    let real = sftp
+        .realpath(profile.root.as_str())
+        .await
+        .map_err(sftp_failed)?;
+    let root = real.files.into_iter().next().map(|f| f.filename);
+    let root = root
+        .filter(|r| r.starts_with('/'))
+        .ok_or_else(|| failed("Ruta remota no válida."))?;
+    let root = if root.len() > 1 {
+        root.trim_end_matches('/').to_owned()
+    } else {
+        root
+    };
+    let folder = sftp
+        .stat(root.as_str())
+        .await
+        .ok()
+        .and_then(|a| metadata(&a.attrs));
+    if !folder.is_some_and(|m| m.is_dir) {
+        return Err(failed("La carpeta remota no existe o no es una carpeta."));
+    }
+    Ok(Session {
+        rt: None,
+        chunk: chunk_size(limits.read_len, limits.write_len, limits.packet_len),
+        posix_rename: has(russh_sftp::extensions::POSIX_RENAME, "1"),
+        fsync: has(russh_sftp::extensions::FSYNC, "1"),
+        statvfs: has(russh_sftp::extensions::STATVFS, "2"),
+        sftp: Arc::new(sftp),
+        root,
+        ssh: Mutex::new(Some(ssh)),
+    })
+}
+
+struct Session {
+    /// Always `Some` once connected; taken only on drop.
+    rt: Option<Runtime>,
+    sftp: Arc<RawSftpSession>,
+    /// Canonical remote root; every real path is checked to stay below it.
+    root: String,
+    chunk: u32,
+    posix_rename: bool,
+    fsync: bool,
+    statvfs: bool,
+    /// Keeps the SSH connection open.
+    ssh: Mutex<Option<client::Handle<Verifier>>>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let Some(rt) = self.rt.take() else { return };
+        let _ = self.sftp.close_session();
+        let ssh = self.ssh.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+        // Blocking is only allowed outside the runtime's own threads.
+        if tokio::runtime::Handle::try_current().is_err() {
+            let _ = rt.block_on(tokio::time::timeout(Duration::from_secs(2), async {
+                if let Some(ssh) = ssh {
+                    let _ = ssh
+                        .disconnect(russh::Disconnect::ByApplication, "", "es")
+                        .await;
+                }
+            }));
+        }
+        rt.shutdown_background();
+    }
+}
+
+impl Session {
+    fn run<T>(&self, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        self.rt
+            .as_ref()
+            .expect("runtime lives until drop")
+            .block_on(work)
+    }
+
+    async fn realpath(&self, path: &str) -> io::Result<String> {
+        let name = self.sftp.realpath(path).await.map_err(map_err)?;
+        let empty = || {
+            error(
+                io::ErrorKind::InvalidData,
+                "El servidor envió una respuesta vacía.",
+            )
+        };
+        name.files
+            .into_iter()
+            .next()
+            .map(|f| f.filename)
+            .ok_or_else(empty)
+    }
+
+    fn scoped(&self, real: String) -> io::Result<String> {
+        if within(&self.root, &real) {
+            Ok(real)
+        } else {
+            Err(error(
+                io::ErrorKind::PermissionDenied,
+                "Un enlace simbólico apunta fuera de la carpeta del disco.",
+            ))
+        }
+    }
+
+    /// Attributes of the entry itself (links not followed); `None` when absent.
+    async fn lstat(&self, real: &str) -> io::Result<Option<FileAttributes>> {
+        match self.sftp.lstat(real).await {
+            Ok(a) => Ok(Some(a.attrs)),
+            Err(SftpError::Status(s)) if s.status_code == StatusCode::NoSuchFile => Ok(None),
+            Err(e) => Err(map_err(e)),
+        }
+    }
+
+    /// Real path of an existing directory path, symlinks resolved and kept below the root.
+    async fn resolve_dir(&self, path: &str) -> io::Result<String> {
+        if path == "/" {
+            return Ok(self.root.clone());
+        }
+        let real = self.realpath(&join_root(&self.root, path)).await?;
+        self.scoped(real)
+    }
+
+    /// Real path for `path` (not `/`): the parent is fully resolved and checked; the final
+    /// component is resolved too when `follow`, so a link cannot lead out of the root.
+    async fn resolve(&self, path: &str, follow: bool) -> io::Result<String> {
+        if path == "/" {
+            return Ok(self.root.clone());
+        }
+        let (parent, name) = parent_and_name(path);
+        let entry = join_root(&self.resolve_dir(parent).await?, &format!("/{name}"));
+        if follow && self.lstat(&entry).await?.is_some_and(|a| a.is_symlink()) {
+            return self.scoped(self.realpath(&entry).await?);
+        }
+        Ok(entry)
+    }
+
+    async fn is_empty_dir(&self, real: &str) -> bool {
+        let Ok(dir) = self.sftp.opendir(real).await else {
+            return false;
+        };
+        let mut empty = true;
+        while let Ok(batch) = self.sftp.readdir(dir.handle.clone()).await {
+            empty &= batch
+                .files
+                .iter()
+                .all(|f| valid_name(f.filename.as_bytes()).is_none());
+        }
+        let _ = self.sftp.close(dir.handle).await;
+        empty
+    }
+
+    async fn list(&self, dir: &str, handle: &SftpHandle) -> io::Result<Vec<DirEntry>> {
+        let mut entries = Vec::new();
+        loop {
+            let batch = match self.sftp.readdir(handle.clone()).await {
+                Ok(batch) => batch,
+                Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => {
+                    return Ok(entries);
+                }
+                Err(e) => return Err(map_err(e)),
+            };
+            for file in batch.files {
+                let Some(name) = valid_name(file.filename.as_bytes()) else {
+                    continue;
+                };
+                let attrs = if file.attrs.is_symlink() {
+                    // Links are shown as their target, and only when it stays inside the root.
+                    let entry = join_root(dir, &format!("/{name}"));
+                    let Ok(target) = self.realpath(&entry).await else {
+                        continue;
+                    };
+                    let Ok(target) = self.scoped(target) else {
+                        continue;
+                    };
+                    let Ok(stat) = self.sftp.stat(target).await else {
+                        continue;
+                    };
+                    stat.attrs
+                } else {
+                    file.attrs
+                };
+                if let Some(metadata) = metadata(&attrs) {
+                    entries.push(DirEntry { name, metadata });
+                }
+            }
+        }
+    }
+}
+
+struct SshRemote(Arc<Session>);
+
+fn not_root(path: &str) -> io::Result<()> {
+    check_path(path)?;
+    if path == "/" {
+        return Err(error(
+            io::ErrorKind::PermissionDenied,
+            "No se puede modificar la raíz del disco.",
+        ));
+    }
+    Ok(())
+}
+
+impl Remote for SshRemote {
+    fn metadata(&self, path: &str) -> io::Result<Metadata> {
+        check_path(path)?;
+        let s = &self.0;
+        s.run(async {
+            let real = s.resolve(path, true).await?;
+            let stat = s.sftp.stat(real).await.map_err(map_err)?;
+            metadata(&stat.attrs)
+                .ok_or_else(|| error(io::ErrorKind::Unsupported, "Tipo de archivo no admitido."))
+        })
+    }
+
+    fn read_dir(&self, path: &str) -> io::Result<Vec<DirEntry>> {
+        check_path(path)?;
+        let s = &self.0;
+        s.run(async {
+            let dir = s.resolve(path, true).await?;
+            let handle = s.sftp.opendir(dir.as_str()).await.map_err(map_err)?.handle;
+            let entries = s.list(&dir, &handle).await;
+            let _ = s.sftp.close(handle).await;
+            entries
+        })
+    }
+
+    fn open(&self, path: &str, mode: OpenMode) -> io::Result<Box<dyn remote::Handle>> {
+        check_path(path)?;
+        if path == "/" {
+            return Err(error(io::ErrorKind::IsADirectory, "Es una carpeta."));
+        }
+        let flags = open_flags(mode)?;
+        let s = &self.0;
+        s.run(async {
+            let real = s.resolve(path, true).await?;
+            if s.lstat(&real).await?.is_some_and(|a| a.is_dir()) {
+                return Err(error(io::ErrorKind::IsADirectory, "Es una carpeta."));
+            }
+            let handle = s
+                .sftp
+                .open(real, flags, FileAttributes::empty())
+                .await
+                .map_err(map_err)?;
+            Ok(Box::new(SshFile {
+                s: s.clone(),
+                handle: handle.handle,
+                writable: mode.write,
+            }) as Box<dyn remote::Handle>)
+        })
+    }
+
+    fn create_dir(&self, path: &str) -> io::Result<()> {
+        check_path(path)?;
+        let exists = || error(io::ErrorKind::AlreadyExists, "Ya existe en el servidor.");
+        if path == "/" {
+            return Err(exists());
+        }
+        let s = &self.0;
+        s.run(async {
+            let real = s.resolve(path, false).await?;
+            if s.lstat(&real).await?.is_some() {
+                return Err(exists());
+            }
+            match s.sftp.mkdir(real.as_str(), FileAttributes::empty()).await {
+                Ok(_) => Ok(()),
+                // Servers report an existing target as a generic failure.
+                Err(_) if s.lstat(&real).await.ok().flatten().is_some() => Err(exists()),
+                Err(e) => Err(map_err(e)),
+            }
+        })
+    }
+
+    fn remove_file(&self, path: &str) -> io::Result<()> {
+        not_root(path)?;
+        let s = &self.0;
+        s.run(async {
+            let real = s.resolve(path, false).await?;
+            match s.lstat(&real).await? {
+                None => Err(error(io::ErrorKind::NotFound, "No existe en el servidor.")),
+                Some(a) if a.is_dir() => Err(error(io::ErrorKind::IsADirectory, "Es una carpeta.")),
+                Some(_) => s.sftp.remove(real).await.map(|_| ()).map_err(map_err),
+            }
+        })
+    }
+
+    fn remove_dir(&self, path: &str) -> io::Result<()> {
+        not_root(path)?;
+        let s = &self.0;
+        s.run(async {
+            let real = s.resolve(path, false).await?;
+            match s.lstat(&real).await? {
+                None => Err(error(io::ErrorKind::NotFound, "No existe en el servidor.")),
+                // A link shown as a folder: remove the link, never its target.
+                Some(a) if a.is_symlink() => s.sftp.remove(real).await.map(|_| ()).map_err(map_err),
+                Some(a) if !a.is_dir() => {
+                    Err(error(io::ErrorKind::NotADirectory, "No es una carpeta."))
+                }
+                Some(_) => match s.sftp.rmdir(real.as_str()).await {
+                    Ok(_) => Ok(()),
+                    Err(_) if !s.is_empty_dir(&real).await => Err(error(
+                        io::ErrorKind::DirectoryNotEmpty,
+                        "La carpeta no está vacía.",
+                    )),
+                    Err(e) => Err(map_err(e)),
+                },
+            }
+        })
+    }
+
+    fn rename(&self, from: &str, to: &str, replace: bool) -> io::Result<()> {
+        not_root(from)?;
+        not_root(to)?;
+        let s = &self.0;
+        s.run(async {
+            let (source, target) = (s.resolve(from, false).await?, s.resolve(to, false).await?);
+            if s.lstat(&source).await?.is_none() {
+                return Err(error(io::ErrorKind::NotFound, "No existe en el servidor."));
+            }
+            if s.lstat(&target).await?.is_none() {
+                return s
+                    .sftp
+                    .rename(source, target)
+                    .await
+                    .map(|_| ())
+                    .map_err(map_err);
+            }
+            if !replace {
+                return Err(error(
+                    io::ErrorKind::AlreadyExists,
+                    "Ya existe en el servidor.",
+                ));
+            }
+            // Replacing must be atomic: never delete the target first.
+            if !s.posix_rename {
+                return Err(error(
+                    io::ErrorKind::Unsupported,
+                    "El servidor no permite reemplazar archivos de forma segura.",
+                ));
+            }
+            s.sftp
+                .posix_rename(source, target)
+                .await
+                .map(|_| ())
+                .map_err(map_err)
+        })
+    }
+
+    fn space(&self) -> io::Result<Space> {
+        let s = &self.0;
+        let unsupported = || {
+            error(
+                io::ErrorKind::Unsupported,
+                "El servidor no informa del espacio libre.",
+            )
+        };
+        if !s.statvfs {
+            return Err(unsupported());
+        }
+        s.run(async {
+            let stat = s
+                .sftp
+                .statvfs(s.root.as_str())
+                .await
+                .map_err(|_| unsupported())?;
+            let bytes = |blocks: u64| {
+                blocks.checked_mul(stat.fragment_size).ok_or_else(|| {
+                    error(io::ErrorKind::InvalidData, "Tamaño de volumen no válido.")
+                })
+            };
+            Ok(Space {
+                total: bytes(stat.blocks)?,
+                free: bytes(stat.blocks_avail)?,
+            })
+        })
+    }
+}
+
+struct SshFile {
+    s: Arc<Session>,
+    handle: SftpHandle,
+    writable: bool,
+}
+
+impl SshFile {
+    fn writable(&self) -> io::Result<()> {
+        if self.writable {
+            Ok(())
+        } else {
+            Err(error(
+                io::ErrorKind::PermissionDenied,
+                "El archivo está abierto en solo lectura.",
+            ))
+        }
+    }
+}
+
+impl remote::Handle for SshFile {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        check_range(offset, buf.len())?;
+        let (sftp, handle) = (&*self.s.sftp, &self.handle);
+        self.s.run(read_pipelined(
+            offset,
+            buf,
+            self.s.chunk,
+            WINDOW,
+            |at, len| {
+                let handle = handle.clone();
+                async move {
+                    match sftp.read(handle, at, len).await {
+                        Ok(data) => Ok(data.data),
+                        Err(SftpError::Status(s)) if s.status_code == StatusCode::Eof => {
+                            Ok(Vec::new())
+                        }
+                        Err(e) => Err(map_err(e)),
+                    }
+                }
+            },
+        ))
+    }
+
+    fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<usize> {
+        self.writable()?;
+        check_range(offset, data.len())?;
+        let (sftp, handle) = (&*self.s.sftp, &self.handle);
+        let send = |at: u64, piece: &[u8]| {
+            let ack = sftp.write_nowait(handle, at, piece).map_err(map_err)?;
+            Ok(Box::pin(
+                async move { ack.await.map(|_| ()).map_err(map_err) },
+            ))
+        };
+        self.s
+            .run(write_pipelined(offset, data, self.s.chunk, WINDOW, send))?;
+        // Every chunk was acknowledged, so nothing was written short.
+        Ok(data.len())
+    }
+
+    fn len(&self) -> io::Result<u64> {
+        self.s.run(async {
+            let stat = self
+                .s
+                .sftp
+                .fstat(self.handle.clone())
+                .await
+                .map_err(map_err)?;
+            stat.attrs.size.ok_or_else(|| {
+                error(
+                    io::ErrorKind::InvalidData,
+                    "El servidor no informó el tamaño.",
+                )
+            })
+        })
+    }
+
+    fn truncate(&self, len: u64) -> io::Result<()> {
+        self.writable()?;
+        check_range(len, 0)?;
+        let attrs = FileAttributes {
+            size: Some(len),
+            ..Default::default()
+        };
+        self.s.run(async {
+            self.s
+                .sftp
+                .fsetstat(self.handle.clone(), attrs)
+                .await
+                .map(|_| ())
+                .map_err(map_err)
+        })
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        // Writes are acknowledged by the server; fsync asks it to reach stable storage.
+        if !self.writable || !self.s.fsync {
+            return Ok(());
+        }
+        self.s.run(async {
+            self.s
+                .sftp
+                .fsync(self.handle.clone())
+                .await
+                .map(|_| ())
+                .map_err(map_err)
+        })
+    }
+}
+
+impl Drop for SshFile {
+    fn drop(&mut self) {
+        if let Some(rt) = &self.s.rt {
+            let (sftp, handle) = (self.s.sftp.clone(), self.handle.clone());
+            rt.spawn(async move {
+                let _ = sftp.close(handle).await;
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netdisk::profile::Auth;
+
+    fn profile(auth: Auth) -> Profile {
+        Profile {
+            name: "Prueba".into(),
+            letter: 'P',
+            host: "192.0.2.1".into(),
+            port: 22,
+            user: "dev".into(),
+            root: "/srv".into(),
+            auth,
+        }
+    }
+
+    fn failure(profile: &Profile, secret: Option<&str>, hosts: &Path) -> String {
+        match connect(profile, secret, None, hosts) {
+            Err(MountError::Failed(text)) => text,
+            Err(other) => panic!("unexpected error: {other:?}"),
+            Ok(_) => panic!("must not connect"),
+        }
+    }
+
+    // These fail before any socket is opened, so no network is involved.
+    #[test]
+    fn local_checks_fail_before_connecting() {
+        let dir = std::env::temp_dir().join(format!("netdisk-ssh-{}-connect", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hosts = dir.join("hosts.json");
+
+        let mut invalid = profile(Auth::Ask);
+        invalid.user = " ".into();
+        assert_eq!(
+            failure(&invalid, Some("x"), &hosts),
+            "Indica el usuario SSH."
+        );
+        assert_eq!(
+            failure(&profile(Auth::Ask), None, &hosts),
+            "Falta la contraseña."
+        );
+
+        std::fs::write(&hosts, "garbage").unwrap();
+        let text = failure(&profile(Auth::Ask), Some("x"), &hosts);
+        assert!(text.contains("claves de confianza"), "{text}");
+        assert_eq!(std::fs::read_to_string(&hosts).unwrap(), "garbage");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn open_rejects_invalid_paths_distinctly_from_the_root() {
+        let kind = |path: &str| {
+            check_path(path)
+                .and_then(|()| not_root(path))
+                .unwrap_err()
+                .kind()
+        };
+        assert_eq!(kind("a"), io::ErrorKind::InvalidInput);
+        assert_eq!(kind("/"), io::ErrorKind::PermissionDenied);
+    }
+}
