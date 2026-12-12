@@ -306,7 +306,16 @@ impl Drop for Session {
 }
 
 impl Session {
+    /// Every request goes through here. Once the session is flagged lost it is fenced:
+    /// a peer that answers again must not receive fresh I/O (and nothing is replayed).
+    /// Close and disconnect on drop do not use this path.
     fn run<T>(&self, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        if self.lost.load(Ordering::SeqCst) {
+            return Err(error(
+                io::ErrorKind::NotConnected,
+                "Se perdió la conexión con el servidor.",
+            ));
+        }
         self.rt
             .as_ref()
             .expect("runtime lives until drop")
@@ -1020,5 +1029,33 @@ mod tests {
         let session = Arc::new(synthetic_session(runtime(), client));
         let remote = SshRemote(session.clone());
         assert!(Arc::ptr_eq(&remote.lost_flag(), &session.lost));
+    }
+
+    #[test]
+    fn a_session_marked_lost_refuses_new_io_even_if_the_peer_answers_again() {
+        use crate::remote::Handle as _;
+        let rt = runtime();
+        let (client, server) = tokio::io::duplex(4096);
+        serve_status(&rt, server, 0);
+        let s = Arc::new(synthetic_session(rt, client));
+        s.run(async { s.sftp.init().await.map(|_| ()).map_err(map_err) })
+            .unwrap();
+        let file = SshFile {
+            s: s.clone(),
+            handle: SftpHandle::from(vec![1u8]),
+            writable: true,
+        };
+        assert_eq!(file.write_at(0, b"a").unwrap(), 1);
+        s.lost.store(true, Ordering::SeqCst);
+        let refused = |e: io::Error| {
+            assert_eq!(e.kind(), io::ErrorKind::NotConnected);
+            assert_eq!(e.to_string(), "Se perdió la conexión con el servidor.");
+        };
+        refused(file.write_at(1, b"b").unwrap_err());
+        refused(file.len().unwrap_err());
+        refused(file.read_at(0, &mut [0u8; 1]).unwrap_err());
+        let remote = SshRemote(s);
+        refused(remote.metadata("/x").unwrap_err());
+        refused(remote.create_dir("/d").unwrap_err());
     }
 }

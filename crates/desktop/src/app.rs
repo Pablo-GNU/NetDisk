@@ -660,9 +660,18 @@ impl App {
                 guard,
                 warning: None,
             };
-            self.fail(format!(
+            let mut text = format!(
                 "{label} · Conexión perdida con el servidor. Pulsa Reconectar o Desmontar; las escrituras pendientes no se reenvían."
-            ));
+            );
+            // An earlier error (such as an unmount write warning) must stay on screen.
+            if let Some(Notice {
+                text: prev,
+                error: true,
+            }) = &self.notice
+            {
+                text = format!("{prev}\n{text}");
+            }
+            self.fail(text);
         }
     }
 

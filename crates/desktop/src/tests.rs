@@ -1078,3 +1078,23 @@ fn the_release_warning_stays_on_the_slot_after_the_banner_is_replaced() {
         Slot::Lost { warning: Some(w), .. } if w.contains("3 escrituras") && w.contains("no se puede garantizar")
     ));
 }
+
+#[test]
+fn a_later_disconnect_keeps_an_earlier_unmount_warning_on_screen() {
+    let (mut a, _d, flags) = linked_all(&[saved("A", 'P'), saved("B", 'Q')]);
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(Message::Unmounted(
+        0,
+        Teardown::Warning("datos de A".into()),
+    ));
+    flags[1].store(true, Ordering::SeqCst);
+    let _ = a.update(Message::Tick);
+    assert!(matches!(a.slots[1], Slot::Lost { .. }));
+    let n = a.notice.as_ref().unwrap();
+    assert!(n.error && n.text.contains("datos de A"), "{}", n.text);
+    assert!(n.text.contains("Conexión perdida") && n.text.contains("(Q:)"));
+    // Later ticks neither repeat nor duplicate anything.
+    let before = n.text.clone();
+    let _ = a.update(Message::Tick);
+    assert_eq!(a.notice.as_ref().unwrap().text, before);
+}
