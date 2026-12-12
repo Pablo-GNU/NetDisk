@@ -2520,7 +2520,7 @@ fn licenses_text_is_the_real_one() {
         "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos"
     );
     assert_eq!(WINFSP_URL, "https://github.com/winfsp/winfsp");
-    let lock = include_str!("../../../Cargo.lock");
+    let lock = include_str!("../../../Cargo.lock").replace("\r\n", "\n");
     for (name, version, license) in CRATES {
         let entry = format!("name = \"{name}\"\nversion = \"{version}\"\n");
         assert!(
