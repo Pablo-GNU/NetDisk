@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant, SystemTime};
 
+use netdisk::locale::{Language, current, tr};
 use netdisk::profile::Profile;
 use netdisk::remote::{Remote, Teardown, Unmount};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
@@ -78,15 +79,23 @@ impl Drop for Drive {
 fn outcome(ledger: &Ledger, stuck: usize) -> Teardown {
     let mut reasons = ledger.warnings();
     if stuck != 0 {
-        reasons.push(format!(
-            "{stuck} archivos seguían con escrituras sin confirmar tras esperar {} s",
-            DRAIN.as_secs()
-        ));
+        reasons.push(drain_timeout(current(), stuck, DRAIN.as_secs()));
     }
     if reasons.is_empty() {
         Teardown::Released
     } else {
         Teardown::Warning(reasons.join("; "))
+    }
+}
+
+fn drain_timeout(lang: Language, stuck: usize, secs: u64) -> String {
+    match lang {
+        Language::English => {
+            format!("{stuck} files still had unconfirmed writes after waiting {secs} s")
+        }
+        Language::Spanish => {
+            format!("{stuck} archivos seguían con escrituras sin confirmar tras esperar {secs} s")
+        }
     }
 }
 
@@ -106,10 +115,11 @@ fn require_winfsp_loaded() -> Result<(), String> {
     let name: Vec<u16> = WINFSP_DLL.encode_utf16().chain([0]).collect();
     // Only asks whether the caller loaded it; nothing is searched or loaded here.
     if unsafe { GetModuleHandleW(name.as_ptr()) }.is_null() {
-        return Err(
-            "WinFsp no está cargado. Comprueba que WinFsp está instalado y reinicia NetDisk."
-                .into(),
-        );
+        return Err(tr(
+            "WinFsp is not loaded. Check that WinFsp is installed and restart NetDisk.",
+            "WinFsp no está cargado. Comprueba que WinFsp está instalado y reinicia NetDisk.",
+        )
+        .into());
     }
     Ok(())
 }
@@ -187,10 +197,11 @@ mod tests {
         let Teardown::Warning(text) = outcome(&ledger, 2) else {
             panic!("a drain timeout must warn");
         };
-        assert!(
-            text.contains("2 archivos") && text.contains("5 s"),
-            "{text}"
+        assert!(text.contains("2 files") && text.contains("5 s"), "{text}");
+        assert!(!text.contains("0 files"), "{text}");
+        assert_eq!(
+            drain_timeout(Language::Spanish, 2, 5),
+            "2 archivos seguían con escrituras sin confirmar tras esperar 5 s"
         );
-        assert!(!text.contains("0 archivos"), "{text}");
     }
 }

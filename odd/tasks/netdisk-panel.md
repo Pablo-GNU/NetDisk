@@ -10,8 +10,8 @@ S4. “Cuando la app es virgen que no tiene nada configurado, sale el boton de "
 S5. “y en cuanto a las cards de los discos, quita la fila de "Sin montar" y "Pedir contraseña" dejando solo la del nombre y la ruta. los botones de "montar y editar" que esten uno al lado del otro en la misma fila y centrados en la card, ademas, en lugar del texto que sean iconos. lo mismo con el de crear disco, que tambien sea icono, es mejor iconos que textos.”
 
 ## Tasks
-T1 S1 | worker (context) | in progress | restore and redraw | pending
-T2 S2 | workers (context, parallel) | pending | localize application and backend notices | pending
+T1 S1 | worker (context) | done | restore and redraw | 613d6fc; 86 lines, medium under_budget. Windows 196/196 on each of three restores, 117 panel tests passed.
+T2 S2 | workers (context, parallel) | in progress | localize application and backend notices | pending
 T3 S3–S5 | worker (context, depends on T2) | pending | icon actions, licenses, empty and scrolling views | pending
 
 ## Log

@@ -1,7 +1,9 @@
 use crate::app::*;
 use crate::form::*;
+use crate::language;
 use crate::theme::{self, Mode, Pal, Preference};
 use crate::tray::Action;
+use netdisk::locale::Language;
 use netdisk::profile::{Auth, Profile, Store};
 use netdisk::remote::{Mount, MountError, Teardown};
 use std::path::PathBuf;
@@ -47,6 +49,8 @@ fn app(profiles: &[String]) -> (App, Dir) {
     let mut app = App::new(Store::load(file).unwrap(), never);
     // Never the machine's real drives.
     app.drives = no_drives;
+    // Tests never touch the backend's global language.
+    app.publish_language = |_| {};
     (app, Dir(dir))
 }
 
@@ -139,7 +143,7 @@ fn form_ask_has_no_password() {
     let mut f = Form::new(&['Z']);
     (f.name, f.host, f.user) = (" Mi disco ".into(), "h".into(), "u".into());
     f.password = Zeroizing::new("ignorada".into());
-    let (p, pw) = f.submit().unwrap();
+    let (p, pw) = f.submit(Language::English).unwrap();
     assert_eq!((p.name.as_str(), &p.auth), ("Mi disco", &Auth::Ask));
     assert!(pw.is_none());
 }
@@ -150,9 +154,12 @@ fn form_private_key_needs_path_and_never_sends_password() {
     (f.name, f.host, f.user, f.method) = ("a".into(), "h".into(), "u".into(), Method::Key);
     f.save = true;
     f.password = Zeroizing::new("x".into());
-    assert_eq!(f.submit().unwrap_err(), "Selecciona una clave privada.");
+    assert_eq!(
+        f.submit(Language::English).unwrap_err(),
+        "Select a private key."
+    );
     f.keyfile = Some(PathBuf::from(r"C:\k\id"));
-    let (p, pw) = f.submit().unwrap();
+    let (p, pw) = f.submit(Language::English).unwrap();
     assert_eq!(p.auth, Auth::Key(PathBuf::from(r"C:\k\id")));
     assert!(pw.is_none());
 }
@@ -161,10 +168,10 @@ fn form_private_key_needs_path_and_never_sends_password() {
 fn form_saved_new_uses_empty_revision() {
     let mut f = Form::new(&['Z']);
     (f.name, f.host, f.user, f.save) = ("a".into(), "h".into(), "u".into(), true);
-    let (p, pw) = f.submit().unwrap();
+    let (p, pw) = f.submit(Language::English).unwrap();
     assert_eq!((p.auth, pw.is_none()), (Auth::Saved(String::new()), true));
     f.password = Zeroizing::new("s3".into());
-    let (_, pw) = f.submit().unwrap();
+    let (_, pw) = f.submit(Language::English).unwrap();
     assert_eq!(pw.as_ref().map(|p| p.as_str()), Some("s3"));
 }
 
@@ -172,10 +179,10 @@ fn form_saved_new_uses_empty_revision() {
 fn form_saved_edit_keeps_revision_unless_password_typed() {
     let mut f = Form::from_profile(&stored(&saved("a", 'Z')));
     assert!(f.has_saved_password() && f.save);
-    let (kept, pw) = f.submit().unwrap();
+    let (kept, pw) = f.submit(Language::English).unwrap();
     assert_eq!((kept.auth, pw.is_none()), (Auth::Saved("90".into()), true));
     f.password = Zeroizing::new("nueva".into());
-    let (fresh, pw) = f.submit().unwrap();
+    let (fresh, pw) = f.submit(Language::English).unwrap();
     assert_eq!(
         (fresh.auth, pw.is_some()),
         (Auth::Saved(String::new()), true)
@@ -188,12 +195,15 @@ fn form_rejects_bad_port_and_missing_letter() {
     (f.name, f.host, f.user) = ("a".into(), "h".into(), "u".into());
     f.port = "70000".into();
     assert_eq!(
-        f.submit().unwrap_err(),
-        "Comprueba el servidor y el puerto SSH."
+        f.submit(Language::English).unwrap_err(),
+        "Check the SSH server and port."
     );
     f.port = "22".into();
     f.letter = None;
-    assert_eq!(f.submit().unwrap_err(), "Selecciona una letra de unidad.");
+    assert_eq!(
+        f.submit(Language::English).unwrap_err(),
+        "Select a drive letter."
+    );
 }
 
 // ---- app: editor ----
@@ -221,7 +231,7 @@ fn duplicate_letter_is_rejected_and_nothing_changes() {
     }
     let _ = a.update(Message::Submit);
     assert_eq!((a.store.profiles().len(), a.slots.len()), (1, 1));
-    assert!(matches!(&a.panel, Panel::Edit { error: Some(e), .. } if e.contains("letra")));
+    assert!(matches!(&a.panel, Panel::Edit { error: Some(e), .. } if e.contains("letter")));
 }
 
 #[test]
@@ -232,7 +242,7 @@ fn saved_without_password_is_rejected_without_adding() {
     let _ = a.update(Message::Submit);
     assert!(a.store.profiles().is_empty() && a.slots.is_empty());
     assert!(matches!(&a.panel, Panel::Edit { error: Some(e), .. }
-        if e == "Introduce la contraseña para esta conexión."));
+        if e == "Enter the password for this connection."));
 }
 
 #[test]
@@ -251,7 +261,7 @@ fn editing_mounted_disk_keeps_active_mapping_and_flags_pending_changes() {
         Slot::Idle | Slot::Unconfirmed { .. } | Slot::Lost { .. } => panic!("must stay mounted"),
     }
     assert!(a.has_pending_changes(0));
-    assert!(a.notice.as_ref().unwrap().text.contains("sigue montado"));
+    assert!(a.notice.as_ref().unwrap().text.contains("is still mounted"));
 }
 
 #[test]
@@ -458,7 +468,13 @@ fn recording(
 
 #[test]
 fn mount_runs_on_a_dedicated_thread() {
-    let out = block_on(mount_off_ui(recording, stored(&ask("A", 'P')), None, None));
+    let out = block_on(mount_off_ui(
+        recording,
+        stored(&ask("A", 'P')),
+        None,
+        None,
+        Language::English,
+    ));
     assert!(matches!(out, Outcome::Trust(f) if f == "SHA256:z"));
     let ran = *MOUNT_THREAD.lock().unwrap();
     assert!(ran.is_some() && ran != Some(thread::current().id()));
@@ -480,7 +496,10 @@ impl Drop for Probe {
 #[test]
 fn guard_drop_happens_off_the_caller_thread() {
     assert_eq!(
-        block_on(release(Box::new(Probe(thread::current().id())))),
+        block_on(release(
+            Box::new(Probe(thread::current().id())),
+            Language::English
+        )),
         Teardown::Released
     );
     assert!(DROPPED_OFF_THREAD.load(Ordering::SeqCst));
@@ -496,7 +515,7 @@ fn mounted_app(profiles: &[String]) -> (App, Dir) {
 }
 
 #[test]
-fn unmount_warns_in_spanish_when_writes_are_uncertain_even_though_the_drive_is_gone() {
+fn unmount_warns_in_english_by_default_when_writes_are_uncertain_even_though_the_drive_is_gone() {
     let (mut a, _d) = mounted_app(&[saved("A", 'P')]);
     let _ = a.update(Message::Toggle(0));
     yes(&mut a);
@@ -508,7 +527,7 @@ fn unmount_warns_in_spanish_when_writes_are_uncertain_even_though_the_drive_is_g
     let n = a.notice.as_ref().unwrap();
     assert!(n.error);
     assert!(
-        n.text.contains("Desmontado, pero no se puede garantizar"),
+        n.text.contains("Unmounted, but it cannot be guaranteed"),
         "{}",
         n.text
     );
@@ -522,7 +541,7 @@ fn unconfirmed_release_is_an_error_that_is_not_called_success() {
     yes(&mut a);
     let _ = a.update(Message::Unmounted(0, Teardown::Unconfirmed("hilo".into())));
     let n = a.notice.as_ref().unwrap();
-    assert!(n.error && n.text.contains("No se pudo confirmar") && !n.text.contains("Desmontado"));
+    assert!(n.error && n.text.contains("Could not confirm") && !n.text.contains("Unmounted"));
     assert!(matches!(a.slots[0], Slot::Unconfirmed { .. }));
 }
 
@@ -533,7 +552,7 @@ fn clean_unmount_is_plain_success() {
     yes(&mut a);
     let _ = a.update(Message::Unmounted(0, Teardown::Released));
     let n = a.notice.as_ref().unwrap();
-    assert!(!n.error && n.text.ends_with("Desmontado"));
+    assert!(!n.error && n.text.ends_with("Unmounted"));
 }
 
 #[test]
@@ -639,7 +658,7 @@ fn a_pending_mount_that_fails_or_asks_trust_while_closing_keeps_its_warning() {
         let _ = a.update(Message::Unmounted(0, Teardown::Warning("w".into())));
         let text = &a.notice.as_ref().unwrap().text;
         assert!(
-            text.contains("(w)") && (text.contains("boom") || text.contains("huella")),
+            text.contains("(w)") && (text.contains("boom") || text.contains("fingerprint")),
             "{text}"
         );
     }
@@ -746,7 +765,7 @@ fn a_lost_link_shows_the_drive_disconnected_and_keeps_its_letter() {
     ));
     assert!(a.pending.is_none() && matches!(a.slots[1], Slot::Idle));
     let n = a.notice.as_ref().unwrap();
-    assert!(n.error && n.text.contains("Conexión perdida") && n.text.contains("(P:)"));
+    assert!(n.error && n.text.contains("Connection to the server lost") && n.text.contains("(P:)"));
     // Disconnected is not released: the letter stays reserved and nothing is mounted.
     assert!(!a.free_letters(Some(1)).contains(&'P'));
     let _ = a.update(Message::Tick);
@@ -789,7 +808,7 @@ fn reconnect_releases_the_old_guard_before_a_fresh_mount_with_the_saved_profile(
     assert!(
         a.notice
             .as_ref()
-            .is_some_and(|n| !n.error && n.text.ends_with("Montado"))
+            .is_some_and(|n| !n.error && n.text.ends_with("Mounted"))
     );
 }
 
@@ -870,9 +889,7 @@ fn a_release_warning_during_reconnect_stays_visible_until_the_user_proceeds() {
         Slot::Lost { guard: None, warning: Some(w), .. } if w.contains("2 escrituras")
     ));
     let n = a.notice.as_ref().unwrap();
-    assert!(
-        n.error && n.text.contains("no se puede garantizar") && n.text.contains("2 escrituras")
-    );
+    assert!(n.error && n.text.contains("cannot be guaranteed") && n.text.contains("2 escrituras"));
     let _ = a.update(Message::Tick);
     assert!(a.pending.is_none() && matches!(a.slots[0], Slot::Lost { .. }));
     assert!(!a.free_letters(None).contains(&'P'));
@@ -908,7 +925,7 @@ fn an_unconfirmed_reconnect_release_keeps_the_letter_reserved_and_blocks_everyth
             .as_ref()
             .unwrap()
             .text
-            .contains("No se pudo confirmar")
+            .contains("Could not confirm")
     );
     assert!(!a.free_letters(None).contains(&'P'));
     let _ = a.update(Message::Reconnect(0));
@@ -937,7 +954,7 @@ fn desmontar_releases_a_lost_drive_and_reports_the_real_outcome() {
             .as_ref()
             .unwrap()
             .text
-            .contains("no se puede garantizar")
+            .contains("cannot be guaranteed")
     );
 }
 
@@ -1124,7 +1141,7 @@ fn the_release_warning_stays_on_the_slot_after_the_banner_is_replaced() {
     assert!(a.notice.is_none());
     assert!(matches!(
         &a.slots[0],
-        Slot::Lost { warning: Some(w), .. } if w.contains("3 escrituras") && w.contains("no se puede garantizar")
+        Slot::Lost { warning: Some(w), .. } if w.contains("3 escrituras") && w.contains("cannot be guaranteed")
     ));
 }
 
@@ -1142,7 +1159,7 @@ fn a_later_disconnect_keeps_an_earlier_unmount_warning_on_screen() {
     assert!(matches!(a.slots[1], Slot::Lost { .. }));
     let n = a.notice.as_ref().unwrap();
     assert!(n.error && n.text.contains("datos de A"), "{}", n.text);
-    assert!(n.text.contains("Conexión perdida") && n.text.contains("(Q:)"));
+    assert!(n.text.contains("Connection to the server lost") && n.text.contains("(Q:)"));
     // Later ticks neither repeat nor duplicate anything.
     let before = n.text.clone();
     let _ = a.update(Message::Tick);
@@ -1255,7 +1272,7 @@ fn a_tray_that_fails_to_start_leaves_the_x_as_a_safe_exit_with_a_visible_error()
     let (mut a, _task) = a.with_tray(Err("sin explorador".into()));
     assert!(!a.tray_ready);
     let n = a.notice.as_ref().unwrap();
-    assert!(n.error && n.text.contains("sin explorador") && n.text.contains("Cerrar la ventana"));
+    assert!(n.error && n.text.contains("sin explorador") && n.text.contains("Closing the window"));
     let _ = a.update(Message::CloseRequest);
     assert!(!a.hidden && asking(&a) == Some((Purpose::Quit, 0)));
 }
@@ -1500,7 +1517,7 @@ fn quit_is_ignored_while_mounting_or_asking_and_says_why() {
     assert!(
         a.notice
             .as_ref()
-            .is_some_and(|n| n.error && n.text.contains("Espera"))
+            .is_some_and(|n| n.error && n.text.contains("Wait for the operation"))
     );
     let _ = a.update(mounted(0));
     let _ = a.update(Message::Toggle(1));
@@ -1780,7 +1797,7 @@ fn the_temporary_letter_is_shown_reserved_and_never_a_pending_change() {
     let _ = a.update(mounted(0));
     assert_eq!(a.mounted_profile(0).map(|p| p.letter), Some('Z'));
     let note = &a.notice.as_ref().unwrap().text;
-    assert!(note.contains("(Z:)") && note.contains("temporal") && note.contains("D:"));
+    assert!(note.contains("(Z:)") && note.contains("temporary") && note.contains("D:"));
     assert!(
         !a.free_letters(Some(1)).contains(&'Z'),
         "reserved until released"
@@ -1902,7 +1919,7 @@ fn creating_validates_the_choice_and_the_submit_again() {
     a.drives = || bit('X');
     let _ = a.update(Message::Submit);
     assert_eq!(a.store.profiles().len(), 1);
-    assert!(matches!(&a.panel, Panel::Edit { error: Some(e), .. } if e.contains("letra")));
+    assert!(matches!(&a.panel, Panel::Edit { error: Some(e), .. } if e.contains("letter")));
 }
 
 #[test]
@@ -1923,7 +1940,7 @@ fn an_externally_taken_preferred_letter_stays_until_the_user_changes_it() {
     a.drives = d_z_used;
     let _ = a.update(Message::Submit);
     assert_eq!(a.store.profiles()[0].letter, 'D');
-    assert!(matches!(&a.panel, Panel::Edit { error: Some(e), .. } if e.contains("letra")));
+    assert!(matches!(&a.panel, Panel::Edit { error: Some(e), .. } if e.contains("letter")));
 }
 
 #[test]
@@ -1958,7 +1975,7 @@ fn an_in_flight_mount_does_not_excuse_a_letter_windows_now_uses() {
     assert_eq!(file(&d), before);
     assert_eq!(a.store.profiles()[0].letter, 'D');
     assert!(matches!(&a.panel, Panel::Edit { error: Some(e), .. }
-        if e == "La letra Z: ya no está disponible. Elige otra letra."));
+        if e == "Drive letter Z: is no longer available. Choose another letter."));
     assert_eq!(mounting_letter(&a), 'Z');
 }
 
@@ -2022,11 +2039,11 @@ fn the_choice_is_remembered_in_its_own_small_file() {
     let d = scratch();
     let base = d.0.join("Local");
     let pref = Preference::in_local_app_data(Some(base.clone().into_os_string()));
-    pref.save(Mode::Light).unwrap();
+    pref.save(Mode::Light, Language::English).unwrap();
     let file = base.join("NetDisk").join("theme");
     assert_eq!(fs::read_to_string(&file).unwrap(), "light");
     assert_eq!(pref.load(), Mode::Light);
-    pref.save(Mode::Dark).unwrap();
+    pref.save(Mode::Dark, Language::English).unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), "dark");
     assert_eq!(pref.load(), Mode::Dark);
     let names: Vec<_> = fs::read_dir(base.join("NetDisk")).unwrap().collect();
@@ -2065,7 +2082,7 @@ fn an_unavailable_settings_folder_keeps_the_switch_and_explains_it() {
         let _ = a.update(Message::SetTheme(Mode::Light));
         assert_eq!(a.mode, Mode::Light);
         let n = a.notice.as_ref().expect("the user is told");
-        assert!(!n.error && n.text.contains("tema"), "{}", n.text);
+        assert!(!n.error && n.text.contains("theme"), "{}", n.text);
         assert_eq!(pref.load(), Mode::Dark);
     }
     // A file where the folder should be cannot be created.
@@ -2078,7 +2095,7 @@ fn an_unavailable_settings_folder_keeps_the_switch_and_explains_it() {
     assert!(
         a.notice
             .as_ref()
-            .is_some_and(|n| n.text.contains("No se pudo recordar el tema"))
+            .is_some_and(|n| n.text.contains("Could not remember the theme"))
     );
 }
 
@@ -2179,4 +2196,256 @@ fn the_themes_have_the_designed_identity() {
     let (mut l, _d) = themed(&Preference::unavailable(), &[]);
     let _ = l.update(Message::SetTheme(Mode::Light));
     assert_eq!(l.theme().palette().background, light.bg);
+}
+
+// ---- Language: preference, persistence, switching, tray, both locales ----
+
+fn spanish(profiles: &[String]) -> (App, Dir) {
+    let (mut a, d) = app(profiles);
+    a.lang = Language::Spanish;
+    (a, d)
+}
+
+fn lingual(pref: &language::Preference, profiles: &[String]) -> (App, Dir) {
+    let (a, d) = app(profiles);
+    (a.with_language(pref.clone()), d)
+}
+
+#[test]
+fn english_is_the_default_and_reading_the_language_never_writes() {
+    let d = scratch();
+    let file = d.0.join("NetDisk").join("language");
+    assert_eq!(
+        language::Preference::at(file.clone()).load(),
+        Language::English
+    );
+    assert_eq!(
+        language::Preference::unavailable().load(),
+        Language::English
+    );
+    assert!(
+        !d.0.join("NetDisk").exists(),
+        "loading must not create anything"
+    );
+    let (a, _d) = lingual(&language::Preference::at(file), &[]);
+    assert_eq!(a.lang, Language::English);
+    assert!(!d.0.join("NetDisk").exists(), "launching must not write");
+}
+
+#[test]
+fn only_en_or_es_is_accepted_from_the_language_file() {
+    let d = scratch();
+    let file = d.0.join("language");
+    let pref = language::Preference::at(file.clone());
+    for (text, want) in [
+        ("es", Language::Spanish),
+        ("es\r\n", Language::Spanish),
+        (" en ", Language::English),
+        ("", Language::English),
+        ("ES", Language::English),
+        ("spanish", Language::English),
+        (
+            "es and a very long tail that is not a language",
+            Language::English,
+        ),
+    ] {
+        fs::write(&file, text).unwrap();
+        assert_eq!(pref.load(), want, "{text:?}");
+    }
+    fs::write(&file, [0xff, 0xfe, 0x00]).unwrap();
+    assert_eq!(pref.load(), Language::English);
+}
+
+#[test]
+fn the_language_is_remembered_in_its_own_file_apart_from_the_theme() {
+    let d = scratch();
+    let base = d.0.join("Local");
+    let base = Some(base.into_os_string());
+    let pref = language::Preference::in_local_app_data(base.clone());
+    pref.save(Language::Spanish).unwrap();
+    let dir = d.0.join("Local").join("NetDisk");
+    assert_eq!(fs::read_to_string(dir.join("language")).unwrap(), "es");
+    assert_eq!(pref.load(), Language::Spanish);
+    Preference::in_local_app_data(base)
+        .save(Mode::Light, Language::English)
+        .unwrap();
+    assert_eq!(fs::read_to_string(dir.join("theme")).unwrap(), "light");
+    assert_eq!(fs::read_to_string(dir.join("language")).unwrap(), "es");
+    pref.save(Language::English).unwrap();
+    assert_eq!(fs::read_to_string(dir.join("language")).unwrap(), "en");
+    assert_eq!(fs::read_to_string(dir.join("theme")).unwrap(), "light");
+}
+
+static PUBLISHED: AtomicUsize = AtomicUsize::new(0);
+fn published(lang: Language) {
+    PUBLISHED.store(1 + (lang == Language::Spanish) as usize, Ordering::SeqCst);
+}
+
+#[test]
+fn switching_language_shows_it_tells_the_backend_remembers_it_and_leaves_disks_alone() {
+    let d = scratch();
+    let file = d.0.join("NetDisk").join("language");
+    let pref = language::Preference::at(file.clone());
+    let (mut a, store_dir) = lingual(&pref, &[ask("Uno", 'P')]);
+    a.publish_language = published;
+    let disks = fs::read(store_dir.0.join("discos.json")).unwrap();
+    let _ = a.update(Message::SetLanguage(Language::English));
+    assert_eq!(PUBLISHED.load(Ordering::SeqCst), 0, "no change, no effect");
+    assert!(!file.exists());
+    let _ = a.update(Message::SetLanguage(Language::Spanish));
+    assert_eq!(a.lang, Language::Spanish);
+    assert_eq!(PUBLISHED.load(Ordering::SeqCst), 2);
+    assert!(a.notice.is_none());
+    assert_eq!(pref.load(), Language::Spanish);
+    // A later launch starts with the remembered language.
+    let (b, _d2) = lingual(&pref, &[]);
+    assert_eq!(b.lang, Language::Spanish);
+    let _ = a.update(Message::SetLanguage(Language::English));
+    assert_eq!(
+        (a.lang, pref.load()),
+        (Language::English, Language::English)
+    );
+    assert_eq!(PUBLISHED.load(Ordering::SeqCst), 1);
+    assert_eq!(fs::read(store_dir.0.join("discos.json")).unwrap(), disks);
+    assert!(matches!(a.slots[0], Slot::Idle) && a.pending.is_none() && a.prompt.is_none());
+    assert_eq!(a.mode, Mode::Dark, "the theme is independent");
+}
+
+#[test]
+fn an_unavailable_settings_folder_keeps_the_language_switch_and_explains_it_in_the_new_language() {
+    let (mut a, _d) = lingual(&language::Preference::unavailable(), &[]);
+    let _ = a.update(Message::SetLanguage(Language::Spanish));
+    assert_eq!(a.lang, Language::Spanish);
+    let n = a.notice.as_ref().expect("the user is told");
+    assert!(
+        !n.error && n.text.contains("el idioma no se recordará"),
+        "{}",
+        n.text
+    );
+    let _ = a.update(Message::SetLanguage(Language::English));
+    let n = a.notice.as_ref().unwrap();
+    assert!(
+        n.text.contains("the language will not be remembered"),
+        "{}",
+        n.text
+    );
+}
+
+#[test]
+fn a_failed_language_save_does_not_replace_shutdown_warnings() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P')]);
+    quit(&mut a);
+    assert!(a.closing);
+    let before = a.notice.as_ref().map(|n| n.text.clone());
+    let _ = a.update(Message::SetLanguage(Language::Spanish));
+    assert_eq!(a.lang, Language::Spanish);
+    assert_eq!(a.notice.as_ref().map(|n| n.text.clone()), before);
+}
+
+#[test]
+fn spanish_fixtures_keep_the_current_spanish_texts() {
+    let (mut a, _d) = spanish(&[saved("A", 'P')]);
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(mounted(0));
+    assert!(
+        a.notice
+            .as_ref()
+            .is_some_and(|n| n.text == "A (P:) · Montado")
+    );
+    let _ = a.update(Message::Toggle(0));
+    yes(&mut a);
+    let _ = a.update(Message::Unmounted(0, Teardown::Warning("x".into())));
+    let n = a.notice.as_ref().unwrap();
+    assert!(
+        n.error && n.text.contains("Desmontado, pero no se puede garantizar"),
+        "{}",
+        n.text
+    );
+
+    assert!(no_letters(Language::Spanish).starts_with("No quedan letras libres"));
+    assert!(no_letters(Language::English).starts_with("No free letters are left"));
+}
+
+#[test]
+fn spanish_form_errors_use_the_explicit_language() {
+    let mut f = Form::new(&['Z']);
+    (f.name, f.host, f.user, f.method) = ("a".into(), "h".into(), "u".into(), Method::Key);
+    assert_eq!(
+        f.submit(Language::Spanish).unwrap_err(),
+        "Selecciona una clave privada."
+    );
+    f.method = Method::Password;
+    f.port = "70000".into();
+    assert_eq!(
+        f.submit(Language::Spanish).unwrap_err(),
+        "Comprueba el servidor y el puerto SSH."
+    );
+    f.port = "22".into();
+    f.letter = None;
+    assert_eq!(
+        f.submit(Language::Spanish).unwrap_err(),
+        "Selecciona una letra de unidad."
+    );
+}
+
+#[test]
+fn the_snapshot_carries_the_language_and_changing_it_republishes_without_changing_actions() {
+    let (mut a, _d) = app(&[saved("A", 'P'), saved("B", 'Q')]);
+    let english = a.snapshot();
+    assert_eq!(english.language, Language::English);
+    let _ = a.update(Message::SetLanguage(Language::Spanish));
+    let spanish = a.snapshot();
+    assert_eq!(spanish.language, Language::Spanish);
+    assert_eq!(a.published.as_ref(), Some(&spanish));
+    assert_ne!(english, spanish);
+    assert_eq!(
+        (&english.mount, &english.unmount),
+        (&spanish.mount, &spanish.unmount)
+    );
+    // A stale choice made in either language is still checked and never reversed.
+    let _ = a.update(Message::Tray(Action::Unmount(0)));
+    assert!(a.prompt.is_none() && matches!(a.slots[0], Slot::Idle));
+    let _ = a.update(Message::Tray(Action::Mount(0)));
+    assert_eq!(pending_mount(&a).0.letter, 'P');
+}
+
+#[test]
+fn a_busy_snapshot_still_names_the_language() {
+    let (mut a, _d) = spanish(&[saved("A", 'P')]);
+    let _ = a.update(Message::Toggle(0));
+    let s = a.snapshot();
+    assert!(!s.can_quit && s.mount.is_empty());
+    assert_eq!(s.language, Language::Spanish);
+}
+
+#[test]
+fn every_screen_builds_in_both_languages() {
+    for lang in [Language::English, Language::Spanish] {
+        let (mut a, _d) = app(&[ask("Uno", 'P'), keyed("Dos", 'Q'), saved("Tres", 'R')]);
+        let _ = a.update(Message::SetLanguage(lang));
+        let _ = a.view();
+        let _ = a.update(Message::Toggle(0));
+        let _ = a.view();
+        let _ = a.update(Message::PromptCancel);
+        let _ = a.update(Message::Toggle(1));
+        let _ = a.view();
+        let _ = a.update(Message::PromptCancel);
+        let _ = a.update(Message::Edit(1));
+        let _ = a.view();
+        let _ = a.update(Message::Method(Method::Password));
+        let _ = a.update(Message::SaveToggled(true));
+        let _ = a.view();
+        let _ = a.update(Message::Toggle(2));
+        let _ = a.update(mounted(2));
+        let _ = a.update(Message::Edit(2));
+        let _ = a.view();
+        let _ = a.update(Message::Toggle(2));
+        let _ = a.view();
+        let _ = a.update(Message::PromptCancel);
+        let (mut e, _d) = app(&[]);
+        let _ = e.update(Message::SetLanguage(lang));
+        let _ = e.view();
+        let _ = e.update(Message::Create);
+        let _ = e.view();
+    }
 }

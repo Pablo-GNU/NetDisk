@@ -634,6 +634,26 @@ fn failed_writes_flushes_and_cleanups_stay_in_the_warnings_after_pending_clears(
 }
 
 #[test]
+fn warnings_are_worded_in_the_requested_language() {
+    let (_, vol, ledger) = setup();
+    let (a, _) = vol.create_new("/a", 0).unwrap();
+    vol.write_node(&a, b"1", 0, false, false).unwrap();
+    drop(a);
+    assert_eq!(
+        ledger.warnings_in(netdisk::locale::Language::English),
+        ["1 files closed without confirming their write"]
+    );
+    assert_eq!(
+        ledger.warnings_in(netdisk::locale::Language::Spanish),
+        ["1 archivos cerrados sin confirmar su escritura"]
+    );
+    assert_eq!(
+        ledger.warnings(),
+        ledger.warnings_in(netdisk::locale::Language::English)
+    );
+}
+
+#[test]
 fn a_file_dropped_while_dirty_is_reported_but_a_flushed_one_is_not() {
     let (_, vol, ledger) = setup();
     let (a, _) = vol.create_new("/a", 0).unwrap();

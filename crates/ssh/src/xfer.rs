@@ -6,6 +6,7 @@ use std::future::Future;
 use std::io;
 
 use futures_util::stream::{FuturesOrdered, StreamExt};
+use netdisk::locale::tr;
 
 /// Default payload per request: OpenSSH's server caps one read at 64 KiB.
 pub(crate) const CHUNK: u32 = 64 * 1024;
@@ -30,7 +31,10 @@ pub(crate) fn check_range(offset: u64, len: usize) -> io::Result<()> {
         Some(end) if end <= i64::MAX as u64 => Ok(()),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Desplazamiento fuera del rango admitido por SFTP.",
+            tr(
+                "Offset outside the range supported by SFTP.",
+                "Desplazamiento fuera del rango admitido por SFTP.",
+            ),
         )),
     }
 }
@@ -38,7 +42,10 @@ pub(crate) fn check_range(offset: u64, len: usize) -> io::Result<()> {
 fn too_long() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        "El servidor devolvió más datos de los pedidos.",
+        tr(
+            "The server returned more data than requested.",
+            "El servidor devolvió más datos de los pedidos.",
+        ),
     )
 }
 

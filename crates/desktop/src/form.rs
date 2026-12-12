@@ -1,5 +1,6 @@
 //! Editor state and its translation into a `Profile` for `Store::save`.
 
+use netdisk::locale::Language;
 use netdisk::profile::{Auth, Profile};
 use std::path::PathBuf;
 use zeroize::Zeroizing;
@@ -82,22 +83,24 @@ impl Form {
 
     /// Profile plus the password for `Store::save`, which is only `Some` for a
     /// newly typed password under `Auth::Saved`. Remaining validation is the store's.
-    pub fn submit(&self) -> Result<(Profile, Option<Zeroizing<String>>), String> {
-        let port = self
-            .port
-            .trim()
-            .parse::<u16>()
-            .map_err(|_| "Comprueba el servidor y el puerto SSH.".to_owned())?;
-        let letter = self
-            .letter
-            .ok_or_else(|| "Selecciona una letra de unidad.".to_owned())?;
+    pub fn submit(&self, lang: Language) -> Result<(Profile, Option<Zeroizing<String>>), String> {
+        let port = self.port.trim().parse::<u16>().map_err(|_| {
+            lang.pick(
+                "Check the SSH server and port.",
+                "Comprueba el servidor y el puerto SSH.",
+            )
+            .to_owned()
+        })?;
+        let letter = self.letter.ok_or_else(|| {
+            lang.pick("Select a drive letter.", "Selecciona una letra de unidad.")
+                .to_owned()
+        })?;
         let mut password = None;
         let auth = match (self.method, self.save) {
-            (Method::Key, _) => Auth::Key(
-                self.keyfile
-                    .clone()
-                    .ok_or_else(|| "Selecciona una clave privada.".to_owned())?,
-            ),
+            (Method::Key, _) => Auth::Key(self.keyfile.clone().ok_or_else(|| {
+                lang.pick("Select a private key.", "Selecciona una clave privada.")
+                    .to_owned()
+            })?),
             (Method::Password, true) if !self.password.is_empty() => {
                 password = Some(self.password.clone());
                 Auth::Saved(String::new())

@@ -86,7 +86,7 @@ fn real_mount_lists_reads_writes_and_unmounts() {
 
     // A second mount on the same letter must be refused, never replace the drive.
     let again = mount(&profile(letter), Arc::new(remote.clone()));
-    assert!(again.err().is_some_and(|e| e.contains("ya está en uso")));
+    assert!(again.err().is_some_and(|e| e.contains("is already in use")));
 
     let mut names: Vec<String> = fs::read_dir(&root)
         .unwrap()

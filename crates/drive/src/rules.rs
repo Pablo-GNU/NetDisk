@@ -4,6 +4,7 @@
 use std::io;
 use std::time::SystemTime;
 
+use netdisk::locale::{Language, current};
 use netdisk::remote::{Handle, check_path};
 
 pub(crate) type St = i32;
@@ -121,15 +122,26 @@ pub(crate) fn wants_write(access: u32) -> bool {
 
 /// `mask` is the `GetLogicalDrives` bitmap (bit 0 is `A:`).
 pub(crate) fn letter_free(mask: u32, letter: char) -> Result<(), String> {
+    letter_free_in(current(), mask, letter)
+}
+
+fn letter_free_in(lang: Language, mask: u32, letter: char) -> Result<(), String> {
     if !letter.is_ascii_uppercase() {
-        return Err("Selecciona una letra de unidad.".into());
+        return Err(lang
+            .pick("Select a drive letter.", "Selecciona una letra de unidad.")
+            .into());
     }
     if mask >> (letter as u32 - 'A' as u32) & 1 == 1 {
-        return Err(format!(
-            "La unidad {letter}: ya está en uso. Elige otra letra."
-        ));
+        return Err(in_use(lang, letter));
     }
     Ok(())
+}
+
+fn in_use(lang: Language, letter: char) -> String {
+    match lang {
+        Language::English => format!("Drive {letter}: is already in use. Choose another letter."),
+        Language::Spanish => format!("La unidad {letter}: ya está en uso. Elige otra letra."),
+    }
 }
 
 /// Owner, group and the only ACE: the mounting user, full access, no inheritance.
@@ -165,22 +177,40 @@ fn overflow() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "offset beyond 64 bits")
 }
 
-/// Spanish explanation of a failed host creation (`creating`) or mount.
+/// Explanation of a failed host creation (`creating`) or mount, in the current language.
 pub(crate) fn describe_failure(letter: char, status: St, creating: bool) -> String {
+    describe_failure_in(current(), letter, status, creating)
+}
+
+fn describe_failure_in(lang: Language, letter: char, status: St, creating: bool) -> String {
     match status {
-        STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND if creating => {
-            "No se encontró el controlador de WinFsp. Comprueba que WinFsp está instalado.".into()
-        }
-        STATUS_OBJECT_NAME_COLLISION => {
-            format!("La unidad {letter}: ya está en uso. Elige otra letra.")
-        }
-        STATUS_ACCESS_DENIED => {
-            format!("Windows no ha dado permiso para montar la unidad {letter}:.")
-        }
-        _ => format!(
-            "No se pudo montar la unidad {letter}: (error 0x{:08X}).",
-            status as u32
-        ),
+        STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND if creating => lang
+            .pick(
+                "The WinFsp driver was not found. Check that WinFsp is installed.",
+                "No se encontró el controlador de WinFsp. Comprueba que WinFsp está instalado.",
+            )
+            .into(),
+        STATUS_OBJECT_NAME_COLLISION => in_use(lang, letter),
+        STATUS_ACCESS_DENIED => match lang {
+            Language::English => {
+                format!("Windows has not granted permission to mount drive {letter}:.")
+            }
+            Language::Spanish => {
+                format!("Windows no ha dado permiso para montar la unidad {letter}:.")
+            }
+        },
+        _ => match lang {
+            Language::English => {
+                format!(
+                    "Could not mount drive {letter}: (error 0x{:08X}).",
+                    status as u32
+                )
+            }
+            Language::Spanish => format!(
+                "No se pudo montar la unidad {letter}: (error 0x{:08X}).",
+                status as u32
+            ),
+        },
     }
 }
 
@@ -326,14 +356,22 @@ mod tests {
     }
 
     #[test]
-    fn busy_letters_are_refused_in_spanish() {
+    fn busy_letters_are_refused_in_english_by_default_and_spanish_on_request() {
         let mask = 0b100; // C:
         assert!(letter_free(mask, 'D').is_ok());
-        let err = letter_free(mask, 'C').unwrap_err();
-        assert!(
-            err.contains("C:") && err.contains("ya está en uso"),
-            "{err}"
+        assert_eq!(
+            letter_free(mask, 'C').unwrap_err(),
+            "Drive C: is already in use. Choose another letter."
         );
+        assert_eq!(
+            letter_free_in(Language::Spanish, mask, 'C').unwrap_err(),
+            "La unidad C: ya está en uso. Elige otra letra."
+        );
+        assert_eq!(
+            letter_free_in(Language::Spanish, 0, '1').unwrap_err(),
+            "Selecciona una letra de unidad."
+        );
+        assert_eq!(letter_free(0, '1').unwrap_err(), "Select a drive letter.");
         assert!(letter_free(0, 'a').is_err() && letter_free(0, '1').is_err());
         assert!(letter_free(1 << 25, 'Z').is_err() && letter_free(1 << 25, 'Y').is_ok());
     }
@@ -347,13 +385,29 @@ mod tests {
     }
 
     #[test]
-    fn mount_failures_are_explained_in_spanish() {
+    fn mount_failures_are_explained_in_both_languages() {
         assert!(
             describe_failure('P', STATUS_OBJECT_NAME_COLLISION, false)
+                .contains("P: is already in use")
+        );
+        assert!(
+            describe_failure_in(Language::Spanish, 'P', STATUS_OBJECT_NAME_COLLISION, false)
                 .contains("P: ya está en uso")
         );
-        assert!(describe_failure('P', STATUS_ACCESS_DENIED, false).contains("permiso"));
+        assert!(describe_failure('P', STATUS_ACCESS_DENIED, false).contains("permission"));
+        assert!(
+            describe_failure_in(Language::Spanish, 'P', STATUS_ACCESS_DENIED, false)
+                .contains("permiso")
+        );
         assert!(describe_failure('P', STATUS_OBJECT_NAME_NOT_FOUND, true).contains("WinFsp"));
+        assert!(
+            describe_failure_in(Language::Spanish, 'P', STATUS_OBJECT_NAME_NOT_FOUND, true)
+                .contains("controlador")
+        );
+        assert!(
+            describe_failure_in(Language::Spanish, 'P', 0xC000_0001u32 as i32, false)
+                .contains("No se pudo montar")
+        );
         let other = describe_failure('P', 0xC000_0001u32 as i32, false);
         assert!(
             other.contains("P:") && other.contains("0xC0000001"),

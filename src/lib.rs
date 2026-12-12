@@ -1,3 +1,4 @@
+pub mod locale;
 pub mod profile;
 pub mod remote;
 

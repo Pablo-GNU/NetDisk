@@ -18,10 +18,12 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use netdisk::locale::Language;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
@@ -36,6 +38,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub(crate) const WINDOW_CLASS: &str = "NetDiskTrayWindow";
 /// Notification-area callback message (`WM_APP + 1`); `lParam` carries the mouse message.
 pub(crate) const CALLBACK_MESSAGE: u32 = WM_APP + 1;
+/// Posted by `publish` when the language changed: the icon's tooltip is rewritten.
+const REFRESH_TIP: u32 = WM_APP + 2;
 
 const ID_OPEN: u32 = 1;
 const ID_QUIT: u32 = 2;
@@ -60,6 +64,8 @@ pub(crate) struct Snapshot {
     pub unmount: Vec<(usize, String)>,
     pub has_mounts: bool,
     pub can_quit: bool,
+    /// Language of the menu and the tooltip; the tray thread reads it, never a global.
+    pub language: Language,
 }
 
 pub(crate) struct Tray {
@@ -70,10 +76,13 @@ pub(crate) struct Tray {
 }
 
 impl Tray {
-    /// Creates the icon. Fails (with Spanish text) if the window or icon cannot be created.
-    pub(crate) fn start() -> Result<(Self, UnboundedReceiver<Action>), String> {
+    /// Creates the icon. Fails (with text in `lang`) if the window or icon cannot be created.
+    pub(crate) fn start(lang: Language) -> Result<(Self, UnboundedReceiver<Action>), String> {
         let (tx, rx) = unbounded();
-        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let snapshot = Arc::new(Mutex::new(Snapshot {
+            language: lang,
+            ..Snapshot::default()
+        }));
         let stopping = Arc::new(AtomicBool::new(false));
         let ctx = Ctx {
             tx,
@@ -86,7 +95,13 @@ impl Tray {
         let thread = std::thread::Builder::new()
             .name("netdisk-tray".into())
             .spawn(move || run(ctx, ready_tx))
-            .map_err(|e| format!("No se pudo iniciar el icono de la bandeja: {e}"))?;
+            .map_err(|e| {
+                crate::language::say!(
+                    lang,
+                    "Could not start the notification area icon: {e}",
+                    "No se pudo iniciar el icono de la bandeja: {e}"
+                )
+            })?;
         match ready_rx.recv_timeout(START_TIMEOUT) {
             Ok(Ok(hwnd)) => Ok((
                 Self {
@@ -101,13 +116,27 @@ impl Tray {
                 let _ = thread.join();
                 Err(e)
             }
-            Err(_) => Err("El icono de la bandeja no respondió al iniciarse.".to_string()),
+            Err(_) => Err(lang
+                .pick(
+                    "The notification area icon did not respond at startup.",
+                    "El icono de la bandeja no respondió al iniciarse.",
+                )
+                .to_string()),
         }
     }
 
     /// Replaces the data the next context menu is built from.
     pub(crate) fn publish(&self, snapshot: Snapshot) {
-        *lock(&self.snapshot) = snapshot;
+        let relabel = {
+            let mut shown = lock(&self.snapshot);
+            let changed = shown.language != snapshot.language;
+            *shown = snapshot;
+            changed
+        };
+        if relabel {
+            // SAFETY: posting to a window handle is valid even if the window is already gone.
+            unsafe { PostMessageW(self.hwnd as HWND, REFRESH_TIP, 0, 0) };
+        }
     }
 }
 
@@ -142,8 +171,13 @@ enum Entry {
     Separator,
 }
 
+/// Tooltip of the notification-area icon.
+fn tooltip(lang: Language) -> &'static str {
+    lang.pick("NetDisk — SFTP drives", "NetDisk — unidades SFTP")
+}
+
 /// Strips control characters, bounds the length and doubles `&` so it is not a mnemonic.
-fn label(raw: &str) -> String {
+fn label(raw: &str, lang: Language) -> String {
     let clean: String = raw
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -151,12 +185,12 @@ fn label(raw: &str) -> String {
         .collect();
     let clean = clean.trim();
     if clean.is_empty() {
-        return "(sin nombre)".to_string();
+        return lang.pick("(unnamed)", "(sin nombre)").to_string();
     }
     clean.replace('&', "&&")
 }
 
-fn list(text: &str, base: u32, entries: &[(usize, String)]) -> Entry {
+fn list(text: &str, base: u32, entries: &[(usize, String)], lang: Language) -> Entry {
     if entries.is_empty() {
         return Entry::Item {
             id: 0,
@@ -168,7 +202,7 @@ fn list(text: &str, base: u32, entries: &[(usize, String)]) -> Entry {
         .iter()
         .take(MAX_ENTRIES)
         .enumerate()
-        .map(|(pos, (_, name))| (base + pos as u32, label(name)))
+        .map(|(pos, (_, name))| (base + pos as u32, label(name, lang)))
         .collect();
     Entry::Submenu {
         text: text.to_string(),
@@ -177,19 +211,25 @@ fn list(text: &str, base: u32, entries: &[(usize, String)]) -> Entry {
 }
 
 fn build_menu(s: &Snapshot) -> Vec<Entry> {
+    let lang = s.language;
     let quit = if s.has_mounts {
-        "Desmontar todo y cerrar"
+        lang.pick("Unmount all and exit", "Desmontar todo y cerrar")
     } else {
-        "Cerrar"
+        lang.pick("Exit", "Cerrar")
     };
     vec![
         Entry::Item {
             id: ID_OPEN,
-            text: "Abrir".into(),
+            text: lang.pick("Open", "Abrir").into(),
             enabled: true,
         },
-        list("Montar", MOUNT_BASE, &s.mount),
-        list("Desmontar", UNMOUNT_BASE, &s.unmount),
+        list(lang.pick("Mount", "Montar"), MOUNT_BASE, &s.mount, lang),
+        list(
+            lang.pick("Unmount", "Desmontar"),
+            UNMOUNT_BASE,
+            &s.unmount,
+            lang,
+        ),
         Entry::Separator,
         Entry::Item {
             id: ID_QUIT,
@@ -266,7 +306,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-fn icon_data(hwnd: HWND, icon: isize) -> NOTIFYICONDATAW {
+fn icon_data(hwnd: HWND, icon: isize, lang: Language) -> NOTIFYICONDATAW {
     // SAFETY: NOTIFYICONDATAW is plain data for which all-zero is valid.
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -275,37 +315,54 @@ fn icon_data(hwnd: HWND, icon: isize) -> NOTIFYICONDATAW {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = CALLBACK_MESSAGE;
     nid.hIcon = icon as _;
-    for (dst, src) in nid.szTip.iter_mut().zip(wide("NetDisk — unidades SFTP")) {
+    for (dst, src) in nid.szTip.iter_mut().zip(wide(tooltip(lang))) {
         *dst = src;
     }
     nid
 }
 
-fn add_icon(hwnd: HWND, icon: isize) -> bool {
-    let nid = icon_data(hwnd, icon);
+fn add_icon(hwnd: HWND, ctx: &Ctx) -> bool {
+    let nid = icon_data(hwnd, ctx.icon, language(ctx));
     // SAFETY: `nid` is fully initialised and outlives the call.
     unsafe { Shell_NotifyIconW(NIM_ADD, &nid) != 0 }
 }
 
-fn fail(ctx: &Ctx, msg: &str) {
+/// The language the panel last published (or started with).
+fn language(ctx: &Ctx) -> Language {
+    lock(&ctx.snapshot).language
+}
+
+fn fail(ctx: &Ctx, en: &str, es: &str) {
+    let msg = language(ctx).pick(en, es);
     let _ = ctx.tx.unbounded_send(Action::Failed(msg.to_string()));
 }
 
 fn run(mut ctx: Ctx, ready: mpsc::Sender<Result<isize, String>>) {
+    let lang = language(&ctx);
     let setup = (|| {
         let (and, xor) = icon_planes(TRAY_ICON_SIZE);
         let side = TRAY_ICON_SIZE as i32;
         // SAFETY: the planes have the sizes CreateIcon reads for a 1bpp/32bpp icon of this size.
         let icon = unsafe { CreateIcon(null_mut(), side, side, 1, 32, and.as_ptr(), xor.as_ptr()) };
         if icon.is_null() {
-            return Err("No se pudo crear el icono de la bandeja.".to_string());
+            return Err(lang
+                .pick(
+                    "Could not create the notification area icon.",
+                    "No se pudo crear el icono de la bandeja.",
+                )
+                .to_string());
         }
         ctx.icon = icon as isize;
         let msg = wide("TaskbarCreated");
         // SAFETY: `msg` is NUL-terminated.
         ctx.taskbar_msg = unsafe { RegisterWindowMessageW(msg.as_ptr()) };
         if ctx.taskbar_msg == 0 {
-            return Err("No se pudo registrar el aviso de reinicio del Explorador.".to_string());
+            return Err(lang
+                .pick(
+                    "Could not register the Explorer restart notice.",
+                    "No se pudo registrar el aviso de reinicio del Explorador.",
+                )
+                .to_string());
         }
         let class = wide(WINDOW_CLASS);
         // SAFETY: standard class registration and window creation with valid, live arguments.
@@ -324,7 +381,12 @@ fn run(mut ctx: Ctx, ready: mpsc::Sender<Result<isize, String>>) {
                 lpszClassName: class.as_ptr(),
             };
             if RegisterClassW(&wc) == 0 {
-                return Err("No se pudo registrar la ventana de la bandeja.".to_string());
+                return Err(lang
+                    .pick(
+                        "Could not register the notification area window.",
+                        "No se pudo registrar la ventana de la bandeja.",
+                    )
+                    .to_string());
             }
             CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
             let title = wide("NetDisk");
@@ -346,12 +408,22 @@ fn run(mut ctx: Ctx, ready: mpsc::Sender<Result<isize, String>>) {
         };
         let _ = hinst;
         if hwnd.is_null() {
-            return Err("No se pudo crear la ventana de la bandeja.".to_string());
+            return Err(lang
+                .pick(
+                    "Could not create the notification area window.",
+                    "No se pudo crear la ventana de la bandeja.",
+                )
+                .to_string());
         }
-        if !add_icon(hwnd, ctx.icon) {
+        if !add_icon(hwnd, &ctx) {
             // SAFETY: the window belongs to this thread.
             unsafe { DestroyWindow(hwnd) };
-            return Err("Windows no permitió añadir el icono a la bandeja.".to_string());
+            return Err(lang
+                .pick(
+                    "Windows did not allow adding the icon to the notification area.",
+                    "Windows no permitió añadir el icono a la bandeja.",
+                )
+                .to_string());
         }
         Ok(hwnd as isize)
     })();
@@ -365,7 +437,11 @@ fn run(mut ctx: Ctx, ready: mpsc::Sender<Result<isize, String>>) {
                 match GetMessageW(&mut msg, null_mut(), 0, 0) {
                     0 => break,
                     -1 => {
-                        fail(&ctx, "Se perdió el icono de la bandeja.");
+                        fail(
+                            &ctx,
+                            "The notification area icon was lost.",
+                            "Se perdió el icono de la bandeja.",
+                        );
                         break;
                     }
                     _ => {
@@ -376,7 +452,11 @@ fn run(mut ctx: Ctx, ready: mpsc::Sender<Result<isize, String>>) {
             }
         }
         if !ctx.stopping.load(Ordering::SeqCst) {
-            fail(&ctx, "El icono de la bandeja se cerró inesperadamente.");
+            fail(
+                &ctx,
+                "The notification area icon closed unexpectedly.",
+                "El icono de la bandeja se cerró inesperadamente.",
+            );
         }
     }
     // SAFETY: cleanup of resources created above on this thread.
@@ -425,7 +505,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                 return 0;
             }
             WM_DESTROY => {
-                let nid = icon_data(hwnd, ctx.icon);
+                let nid = icon_data(hwnd, ctx.icon, language(&ctx));
                 // SAFETY: removes our icon; ends this thread's message loop.
                 unsafe {
                     Shell_NotifyIconW(NIM_DELETE, &nid);
@@ -434,12 +514,19 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                 return 0;
             }
             m if m == ctx.taskbar_msg && m != 0 => {
-                if !add_icon(hwnd, ctx.icon) {
+                if !add_icon(hwnd, &ctx) {
                     fail(
                         &ctx,
+                        "Could not restore the notification area icon after Explorer restarted.",
                         "No se pudo restaurar el icono de la bandeja tras reiniciar el Explorador.",
                     );
                 }
+                return 0;
+            }
+            REFRESH_TIP => {
+                let nid = icon_data(hwnd, ctx.icon, language(&ctx));
+                // SAFETY: `nid` is fully initialised and outlives the call.
+                unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
                 return 0;
             }
             _ => {}
@@ -528,6 +615,14 @@ mod tests {
             unmount: vec![(5, "Nube\n\tX".into())],
             has_mounts: true,
             can_quit: true,
+            language: Language::English,
+        }
+    }
+
+    fn spanish(s: Snapshot) -> Snapshot {
+        Snapshot {
+            language: Language::Spanish,
+            ..s
         }
     }
 
@@ -538,14 +633,14 @@ mod tests {
             menu[0],
             Entry::Item {
                 id: ID_OPEN,
-                text: "Abrir".into(),
+                text: "Open".into(),
                 enabled: true
             }
         );
         assert_eq!(
             menu[1],
             Entry::Submenu {
-                text: "Montar".into(),
+                text: "Mount".into(),
                 items: vec![
                     (MOUNT_BASE, "Casa && Oficina".into()),
                     (MOUNT_BASE + 1, "Backup".into())
@@ -555,7 +650,7 @@ mod tests {
         assert_eq!(
             menu[2],
             Entry::Submenu {
-                text: "Desmontar".into(),
+                text: "Unmount".into(),
                 items: vec![(UNMOUNT_BASE, "Nube  X".into())]
             }
         );
@@ -563,9 +658,34 @@ mod tests {
             menu[4],
             Entry::Item {
                 id: ID_QUIT,
-                text: "Desmontar todo y cerrar".into(),
+                text: "Unmount all and exit".into(),
                 enabled: true
             }
+        );
+    }
+
+    #[test]
+    fn spanish_menu_and_tooltip_keep_the_same_actions() {
+        let menu = build_menu(&spanish(snap()));
+        let texts: Vec<&str> = menu
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Item { text, .. } | Entry::Submenu { text, .. } => Some(text.as_str()),
+                Entry::Separator => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            ["Abrir", "Montar", "Desmontar", "Desmontar todo y cerrar"]
+        );
+        let idle = build_menu(&spanish(Snapshot::default()));
+        assert!(matches!(&idle[4], Entry::Item { text, .. } if text == "Cerrar"));
+        assert_eq!(tooltip(Language::English), "NetDisk — SFTP drives");
+        assert_eq!(tooltip(Language::Spanish), "NetDisk — unidades SFTP");
+        // Ids and actions do not depend on the words shown.
+        assert_eq!(
+            resolve(&spanish(snap()), MOUNT_BASE + 1),
+            Some(Action::Mount(7))
         );
     }
 
@@ -576,7 +696,7 @@ mod tests {
             menu[4],
             Entry::Item {
                 id: ID_QUIT,
-                text: "Cerrar".into(),
+                text: "Exit".into(),
                 enabled: false
             }
         );
@@ -585,7 +705,7 @@ mod tests {
             menu[1],
             Entry::Item {
                 id: 0,
-                text: "Montar".into(),
+                text: "Mount".into(),
                 enabled: false
             }
         );
@@ -593,7 +713,7 @@ mod tests {
             menu[2],
             Entry::Item {
                 id: 0,
-                text: "Desmontar".into(),
+                text: "Unmount".into(),
                 enabled: false
             }
         );
@@ -626,8 +746,9 @@ mod tests {
 
     #[test]
     fn labels_are_bounded_and_never_empty() {
-        assert_eq!(label("  \n "), "(sin nombre)");
-        assert_eq!(label(&"a".repeat(500)).len(), MAX_LABEL);
+        assert_eq!(label("  \n ", Language::English), "(unnamed)");
+        assert_eq!(label("  \n ", Language::Spanish), "(sin nombre)");
+        assert_eq!(label(&"a".repeat(500), Language::English).len(), MAX_LABEL);
     }
 
     #[test]
