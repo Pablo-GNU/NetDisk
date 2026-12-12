@@ -1411,7 +1411,7 @@ fn the_tray_asks_before_unmounting_with_the_same_flow() {
     a.tray_ready = true;
     let _ = a.update(Message::CloseRequest);
     tray(&mut a, Action::Unmount(1));
-    assert!(!a.hidden, "the confirmation needs the panel");
+    assert!(a.hidden, "the native confirmation never restores the panel");
     assert_eq!(asking(&a), Some((Purpose::Unmount, 1)));
     assert!(guards_kept(&a) && a.pending.is_none());
     let _ = a.update(Message::PromptCancel);
@@ -2719,4 +2719,259 @@ fn licenses_and_a_late_prompt_never_render_as_two_overlays() {
     assert_eq!(layers(&a), 2);
     let _ = a.update(Message::Escape); // then the licenses
     assert!(!a.licenses && a.pending.is_none() && matches!(a.slots[0], Slot::Idle));
+}
+
+/// A hidden app (tray ready) holding the given disks, none of them asked about yet.
+fn hidden_app(profiles: &[String]) -> (App, Dir) {
+    let (mut a, d) = mounted_app(profiles);
+    a.tray_ready = true;
+    let _ = a.update(Message::CloseRequest);
+    assert!(a.hidden);
+    (a, d)
+}
+
+/// The ticket of the native confirmation in flight.
+fn ticket(a: &App) -> u64 {
+    a.native.expect("a native confirmation is in flight")
+}
+
+fn answer(a: &mut App, ticket: u64, disk: usize, yes: bool) {
+    let _ = a.update(Message::Confirmed(ticket, disk, yes));
+}
+
+#[test]
+fn hidden_tray_unmount_no_keeps_the_disk_and_the_window_hidden() {
+    let (mut a, _d) = hidden_app(&[saved("A", 'P'), saved("B", 'Q')]);
+    tray(&mut a, Action::Unmount(1));
+    assert!(a.hidden, "the dialog is native: the panel stays hidden");
+    assert_eq!(asking(&a), Some((Purpose::Unmount, 1)));
+    let t = ticket(&a);
+    // A repeated menu choice while the dialog is open neither re-asks nor changes it.
+    tray(&mut a, Action::Unmount(0));
+    tray(&mut a, Action::Quit);
+    assert_eq!(asking(&a), Some((Purpose::Unmount, 1)));
+    assert_eq!(a.native, Some(t));
+    answer(&mut a, t, 1, false);
+    assert!(a.hidden && a.prompt.is_none() && a.native.is_none());
+    assert!(
+        guards_kept(&a)
+            && a.pending.is_none()
+            && a.notice.as_ref().is_none_or(|n| !n.error)
+            && !a.closing
+    );
+}
+
+#[test]
+fn hidden_tray_unmount_yes_releases_only_that_disk_and_a_clean_end_stays_hidden() {
+    let (mut a, _d) = hidden_app(&[saved("A", 'P'), saved("B", 'Q')]);
+    tray(&mut a, Action::Unmount(1));
+    let t = ticket(&a);
+    answer(&mut a, t, 1, true);
+    assert!(a.hidden && a.prompt.is_none() && a.native.is_none());
+    assert!(matches!(a.slots[1], Slot::Mounted { guard: None, .. }));
+    assert!(guards_kept_for(&a, 0));
+    assert!(matches!(&a.pending, Some(p) if p.index == 1 && matches!(p.op, Op::Unmount)));
+    let _ = a.update(Message::Unmounted(1, Teardown::Released));
+    assert!(a.hidden, "a clean unmount never restores the window");
+    assert!(matches!(a.slots[1], Slot::Idle) && guards_kept_for(&a, 0));
+    assert!(a.notice.as_ref().is_some_and(|n| !n.error));
+}
+
+#[test]
+fn a_serious_failure_after_a_hidden_unmount_does_show_the_panel() {
+    let (mut a, _d) = hidden_app(&[saved("A", 'P')]);
+    tray(&mut a, Action::Unmount(0));
+    let t = ticket(&a);
+    answer(&mut a, t, 0, true);
+    assert!(a.hidden);
+    let _ = a.update(Message::Unmounted(0, Teardown::Warning("w".into())));
+    assert!(!a.hidden, "the warning needs the panel");
+    assert!(
+        a.notice
+            .as_ref()
+            .is_some_and(|n| n.error && n.text.contains("(w)"))
+    );
+}
+
+#[test]
+fn stale_or_duplicated_native_replies_never_unmount_anything() {
+    let (mut a, _d) = hidden_app(&[saved("A", 'P'), saved("B", 'Q')]);
+    // No dialog in flight: any reply is ignored.
+    answer(&mut a, 1, 0, true);
+    assert!(a.prompt.is_none() && a.pending.is_none() && guards_kept(&a));
+    tray(&mut a, Action::Unmount(0));
+    let old = ticket(&a);
+    answer(&mut a, old, 0, false);
+    tray(&mut a, Action::Unmount(1));
+    let new = ticket(&a);
+    assert_ne!(old, new);
+    // The first dialog's late Yes (its answer arrived twice) must not touch disk 1 or 0.
+    answer(&mut a, old, 0, true);
+    answer(&mut a, old, 1, true);
+    answer(&mut a, new, 0, true);
+    assert_eq!(asking(&a), Some((Purpose::Unmount, 1)));
+    assert!(a.pending.is_none() && guards_kept(&a) && a.native == Some(new));
+    answer(&mut a, new, 1, true);
+    assert!(matches!(a.slots[1], Slot::Mounted { guard: None, .. }) && guards_kept_for(&a, 0));
+    // A duplicate of the accepted answer finds nothing to confirm.
+    answer(&mut a, new, 1, true);
+    assert!(guards_kept_for(&a, 0) && a.native.is_none());
+}
+
+#[test]
+fn the_x_or_the_panel_answer_invalidates_the_native_dialog() {
+    let (mut a, _d) = hidden_app(&[saved("A", 'P')]);
+    tray(&mut a, Action::Unmount(0));
+    let t = ticket(&a);
+    // The user opens the panel meanwhile and answers there: the dialog's Yes is stale.
+    tray(&mut a, Action::Open);
+    assert!(!a.hidden && asking(&a).is_some());
+    let _ = a.update(Message::PromptCancel);
+    answer(&mut a, t, 0, true);
+    assert!(a.prompt.is_none() && a.pending.is_none() && guards_kept(&a));
+    // The X dismisses the question: a late Yes releases nothing.
+    let _ = a.update(Message::CloseRequest);
+    tray(&mut a, Action::Unmount(0));
+    let t = ticket(&a);
+    let _ = a.update(Message::CloseRequest);
+    assert!(a.hidden && a.prompt.is_none());
+    answer(&mut a, t, 0, true);
+    assert!(a.pending.is_none() && guards_kept(&a));
+}
+
+#[test]
+fn hidden_tray_quit_asks_each_disk_in_turn_and_one_no_aborts_all() {
+    let (mut a, _d) = hidden_app(&[saved("A", 'P'), saved("B", 'Q'), saved("C", 'R')]);
+    tray(&mut a, Action::Quit);
+    assert!(a.hidden && !a.closing);
+    assert_eq!(asking(&a), Some((Purpose::Quit, 0)));
+    let first = ticket(&a);
+    answer(&mut a, first, 0, true);
+    assert_eq!(asking(&a), Some((Purpose::Quit, 1)), "one dialog per disk");
+    let second = ticket(&a);
+    assert_ne!(first, second);
+    assert!(a.hidden && guards_kept(&a) && !a.closing);
+    answer(&mut a, first, 1, true);
+    assert_eq!(
+        a.native,
+        Some(second),
+        "the previous disk's answer is stale"
+    );
+    answer(&mut a, second, 1, true);
+    let third = ticket(&a);
+    assert_eq!(asking(&a), Some((Purpose::Quit, 2)));
+    answer(&mut a, third, 2, false);
+    assert!(a.hidden && a.prompt.is_none() && a.native.is_none());
+    assert!(
+        guards_kept(&a)
+            && !a.closing
+            && a.pending.is_none()
+            && a.notice.as_ref().is_none_or(|n| !n.error)
+    );
+}
+
+#[test]
+fn hidden_tray_quit_releases_only_after_every_disk_said_yes_without_showing() {
+    let (mut a, _d) = hidden_app(&[saved("A", 'P'), saved("B", 'Q')]);
+    tray(&mut a, Action::Quit);
+    let t = ticket(&a);
+    answer(&mut a, t, 0, true);
+    assert!(guards_kept(&a), "nothing is released before the last yes");
+    let t = ticket(&a);
+    answer(&mut a, t, 1, true);
+    assert!(a.closing && a.hidden && a.native.is_none());
+    assert!(
+        a.slots
+            .iter()
+            .all(|s| matches!(s, Slot::Mounted { guard: None, .. }))
+    );
+    let _ = a.update(Message::Unmounted(0, Teardown::Released));
+    let _ = a.update(Message::Unmounted(1, Teardown::Released));
+    assert!(
+        a.hidden && !a.closing,
+        "a clean exit never restores the window"
+    );
+}
+
+#[test]
+fn hidden_tray_quit_with_a_warning_shows_the_panel() {
+    let (mut a, _d) = hidden_app(&[saved("A", 'P')]);
+    tray(&mut a, Action::Quit);
+    let t = ticket(&a);
+    answer(&mut a, t, 0, true);
+    let _ = a.update(Message::Unmounted(0, Teardown::Warning("w".into())));
+    assert!(!a.hidden && !a.closing);
+}
+
+#[test]
+fn hidden_prompts_for_secrets_and_host_trust_still_use_the_panel() {
+    let (mut a, _d) = app(&[ask("A", 'P')]);
+    a.tray_ready = true;
+    let _ = a.update(Message::CloseRequest);
+    tray(&mut a, Action::Mount(0));
+    assert!(!a.hidden && matches!(a.prompt, Some(Prompt::Secret { .. })));
+    assert!(a.native.is_none());
+    let _ = a.update(Message::PromptCancel);
+    let _ = a.update(Message::CloseRequest);
+    assert!(a.hidden);
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(Message::PromptInput(Secret::new("x")));
+    let _ = a.update(Message::PromptSubmit);
+    let _ = a.update(Message::Finished(0, Outcome::Trust("SHA256:abc".into())));
+    assert!(!a.hidden && matches!(a.prompt, Some(Prompt::Trust { .. })));
+}
+
+#[test]
+fn a_visible_tray_unmount_keeps_the_iced_confirmation() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P')]);
+    tray(&mut a, Action::Unmount(0));
+    assert!(!a.hidden && a.native.is_none());
+    assert_eq!(asking(&a), Some((Purpose::Unmount, 0)));
+    yes(&mut a);
+    assert!(a.pending.is_some());
+}
+
+#[test]
+fn the_native_question_names_the_disk_in_both_languages() {
+    use crate::app::confirmation::Question;
+    let q = Question::new(
+        Language::English,
+        Purpose::Quit,
+        "netdisk-synthetic (Z:)",
+        2,
+        3,
+    );
+    assert_eq!(q.title, "NetDisk - Exit");
+    assert!(
+        q.text
+            .contains("Unmount netdisk-synthetic (Z:) and exit NetDisk?")
+    );
+    assert!(q.text.contains("Disk 2 of 3"));
+    let q = Question::new(
+        Language::Spanish,
+        Purpose::Unmount,
+        "netdisk-synthetic (Z:)",
+        1,
+        1,
+    );
+    assert_eq!(q.title, "NetDisk - Desmontar");
+    assert!(q.text.contains("¿Desmontar netdisk-synthetic (Z:)?"));
+    assert!(!q.text.contains("Disco"));
+}
+
+/// Opt-in, interactive: shows the real native dialog with a synthetic label so a person or
+/// script can answer it. Run with `--ignored`; the expected answer is No.
+#[test]
+#[ignore = "shows a real native dialog titled \"NetDisk - Unmount\"; answer No"]
+fn native_confirmation_dialog_answers_no_when_declined() {
+    use crate::app::confirmation::{Question, confirm};
+    let q = Question::new(
+        Language::English,
+        Purpose::Unmount,
+        "netdisk-synthetic (Z:)",
+        1,
+        1,
+    );
+    assert_eq!(q.title, "NetDisk - Unmount");
+    assert!(!confirm(&q), "the dialog was not declined");
 }

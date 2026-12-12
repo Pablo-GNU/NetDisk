@@ -17,6 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use zeroize::Zeroizing;
 
+#[path = "confirmation.rs"]
+pub(crate) mod confirmation;
+
 pub const PROMPT_INPUT: &str = "prompt-input";
 pub const NAME_INPUT: &str = "name-input";
 /// Reading each mount's loss flag is an atomic load; this only bounds how stale it is.
@@ -105,6 +108,9 @@ pub enum Message {
     CloseRequest,
     /// "Sí" in the unmount confirmation for the disk being asked about.
     ConsentYes,
+    /// The native dialog's answer: (ticket, disk asked about, yes). Only the dialog in
+    /// flight for that very disk counts.
+    Confirmed(u64, usize, bool),
     Tray(Action),
     /// The window was just shown again: change the background by an invisible step.
     Repaint,
@@ -248,6 +254,9 @@ pub struct App {
     pub(crate) tray_ready: bool,
     /// The window is hidden in the notification area.
     pub(crate) hidden: bool,
+    /// Ticket of the native confirmation in flight for the current `Prompt::Release`.
+    pub(crate) native: Option<u64>,
+    native_seq: u64,
     /// Flips after each restore so the presenter sees a new background and repaints.
     pub(crate) repaint: bool,
     /// Counts error notices so a new one can bring a hidden window back.
@@ -283,6 +292,8 @@ impl App {
             tray: None,
             tray_ready: false,
             hidden: false,
+            native: None,
+            native_seq: 0,
             repaint: false,
             notice_seq: 0,
             published: None,
@@ -573,7 +584,7 @@ impl App {
         self.sync_tray();
         // A hidden window comes back when it needs the user: a prompt or a new error.
         // Hiding on purpose never pops back up for the notice its own cancellation made.
-        if self.hidden && !hiding && (self.prompt.is_some() || self.notice_seq != errors) {
+        if self.hidden && !hiding && (self.needs_panel() || self.notice_seq != errors) {
             return Task::batch([task, self.show()]);
         }
         task
@@ -663,6 +674,7 @@ impl App {
             Message::Orphan(teardown) => self.orphan(teardown),
             Message::CloseRequest => return self.close_window(),
             Message::ConsentYes => return self.consent_yes(),
+            Message::Confirmed(ticket, disk, yes) => return self.confirmed(ticket, disk, yes),
             Message::Tray(action) => return self.tray_action(action),
             Message::Repaint => self.repaint = !self.repaint,
             Message::Dismiss => self.notice = None,
@@ -786,8 +798,7 @@ impl App {
             return Task::none();
         }
         if self.holds_guard(i) {
-            self.ask_release(Purpose::Unmount, vec![i]);
-            return Task::none();
+            return self.ask_release(Purpose::Unmount, vec![i]);
         }
         let profile = self.store.profiles()[i].clone();
         // Ask about the letter before asking for any secret.
@@ -933,6 +944,7 @@ impl App {
     }
 
     fn cancel_prompt(&mut self) {
+        self.native = None;
         match self.prompt.take() {
             Some(Prompt::Trust { .. }) => {
                 self.fail(
@@ -957,15 +969,70 @@ impl App {
     }
 
     /// The one place that asks before releasing a mounted disk, whatever its origin.
-    fn ask_release(&mut self, purpose: Purpose, disks: Vec<usize>) {
+    /// While the window is hidden the question is a native dialog, so the panel stays hidden.
+    fn ask_release(&mut self, purpose: Purpose, disks: Vec<usize>) -> Task<Message> {
         if self.closing || self.pending.is_some() || self.prompt.is_some() || disks.is_empty() {
-            return;
+            return Task::none();
         }
         self.prompt = Some(Prompt::Release {
             purpose,
             disks,
             asked: 0,
         });
+        self.ask_natively()
+    }
+
+    /// Opens the native dialog for the disk the release prompt is asking about, if the
+    /// window is hidden. Each dialog gets a fresh ticket, so any older answer is stale.
+    fn ask_natively(&mut self) -> Task<Message> {
+        self.native = None;
+        let Some(Prompt::Release {
+            purpose,
+            disks,
+            asked,
+        }) = &self.prompt
+        else {
+            return Task::none();
+        };
+        let (purpose, disk, position, total) = (*purpose, disks[*asked], asked + 1, disks.len());
+        let Some(profile) = self.mounted_profile(disk).filter(|_| self.hidden) else {
+            return Task::none();
+        };
+        let label = format!("{} ({}:)", profile.name, profile.letter);
+        let question = confirmation::Question::new(self.lang, purpose, &label, position, total);
+        self.native_seq += 1;
+        let ticket = self.native_seq;
+        self.native = Some(ticket);
+        Task::perform(confirmation::ask(question), move |yes| {
+            Message::Confirmed(ticket, disk, yes)
+        })
+    }
+
+    /// A native answer counts only for the dialog still in flight, for the disk the prompt
+    /// is asking about right now; anything else is stale and changes nothing.
+    fn confirmed(&mut self, ticket: u64, disk: usize, yes: bool) -> Task<Message> {
+        let current = matches!(
+            &self.prompt,
+            Some(Prompt::Release { disks, asked, .. }) if disks.get(*asked) == Some(&disk)
+        );
+        if self.native != Some(ticket) || !current {
+            return Task::none();
+        }
+        if yes {
+            self.consent_yes()
+        } else {
+            self.cancel_prompt();
+            Task::none()
+        }
+    }
+
+    /// Whether the open prompt needs the panel: a release question in a native dialog does not.
+    fn needs_panel(&self) -> bool {
+        match &self.prompt {
+            None => false,
+            Some(Prompt::Release { .. }) => self.native.is_none(),
+            Some(_) => true,
+        }
     }
 
     /// "Sí": next disk to ask about, or, once all agreed, the release itself.
@@ -978,6 +1045,7 @@ impl App {
         else {
             return Task::none();
         };
+        self.native = None;
         asked += 1;
         while asked < disks.len() && !self.holds_guard(disks[asked]) {
             asked += 1;
@@ -988,7 +1056,7 @@ impl App {
                 disks,
                 asked,
             });
-            return Task::none();
+            return self.ask_natively();
         }
         match purpose {
             Purpose::Quit => self.close_request(),
@@ -1070,8 +1138,7 @@ impl App {
         if disks.is_empty() {
             return self.close_request();
         }
-        self.ask_release(Purpose::Quit, disks);
-        Task::none()
+        self.ask_release(Purpose::Quit, disks)
     }
 
     /// Menu choices may be stale: each is revalidated and never turns into the opposite action.
@@ -1085,8 +1152,8 @@ impl App {
                 self.forward(task)
             }
             Action::Unmount(i) if self.holds_guard(i) => {
-                self.ask_release(Purpose::Unmount, vec![i]);
-                self.forward(Task::none())
+                let task = self.ask_release(Purpose::Unmount, vec![i]);
+                self.forward(task)
             }
             Action::Mount(_) | Action::Unmount(_) => Task::none(),
             Action::Failed(why) => {
@@ -1104,7 +1171,7 @@ impl App {
 
     /// A prompt raised from the tray must be seen, even if the window is only behind others.
     fn forward(&mut self, task: Task<Message>) -> Task<Message> {
-        if self.prompt.is_some() {
+        if self.needs_panel() {
             return Task::batch([task, self.show()]);
         }
         task
@@ -1343,10 +1410,7 @@ impl App {
                 self.slots[i] = Slot::Idle;
                 self.toggle(i)
             }
-            Slot::Lost { guard: Some(_), .. } => {
-                self.ask_release(Purpose::Reconnect, vec![i]);
-                Task::none()
-            }
+            Slot::Lost { guard: Some(_), .. } => self.ask_release(Purpose::Reconnect, vec![i]),
             _ => Task::none(),
         }
     }
@@ -1421,6 +1485,7 @@ impl App {
     pub(crate) fn close_request(&mut self) -> Task<Message> {
         self.closing = true;
         self.prompt = None;
+        self.native = None;
         let mut releases = Vec::new();
         let lang = self.lang;
         for (i, slot) in self.slots.iter_mut().enumerate() {
