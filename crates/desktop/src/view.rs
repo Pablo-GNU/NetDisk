@@ -24,7 +24,7 @@ pub(crate) mod licenses;
 type Ui<'a> = Element<'a, Message>;
 
 /// Width of the editor column; the disk list takes the rest.
-pub(crate) const EDITOR_WIDTH: f32 = 580.0;
+pub(crate) const EDITOR_WIDTH: f32 = 620.0;
 
 /// Id of the editor's container: the tests measure everything inside it.
 pub(crate) fn editor_id() -> container::Id {
@@ -32,9 +32,9 @@ pub(crate) fn editor_id() -> container::Id {
 }
 
 /// Smallest window the panel allows: the largest editor (see `layout_tests`) fits whole.
-pub(crate) const MIN_SIZE: Size = Size::new(1100.0, 680.0);
+pub(crate) const MIN_SIZE: Size = Size::new(1140.0, 680.0);
 /// Size of a new window.
-pub(crate) const DEFAULT_SIZE: Size = Size::new(1180.0, 700.0);
+pub(crate) const DEFAULT_SIZE: Size = Size::new(1220.0, 700.0);
 
 const BOLD: Font = Font {
     weight: Weight::Bold,
@@ -106,7 +106,7 @@ fn clipped<'a>(p: Pal, full: String, line: crate::ellipsis::Ellipsis<iced::Rende
 fn frame(content: Ui<'_>) -> Ui<'_> {
     container(container(content).max_width(1120).height(Fill))
         .center_x(Fill)
-        .padding([10, 24])
+        .padding([8, 24])
         .height(Fill)
         .into()
 }
@@ -416,7 +416,7 @@ impl App {
         ]
         .spacing(8)
         .align_y(Vertical::Center);
-        frame(column![body, status].spacing(10).height(Fill).into())
+        frame(column![body, status].spacing(6).height(Fill).into())
     }
 
     /// Nothing configured and no editor open: the screen is one create button.
@@ -680,7 +680,7 @@ impl App {
         } else {
             l.pick("Save changes", "Guardar cambios")
         };
-        let mut f = Column::new().spacing(8);
+        let mut f = Column::new().spacing(6);
         f = f.push(
             row![
                 text(if fresh {
@@ -700,20 +700,10 @@ impl App {
             ]
             .align_y(Vertical::Center),
         );
-        // Mounted and the saved letter held by something else (the disk runs on a temporary
-        // letter): one short banner says both, so the form keeps its height.
-        let occupied = self.unavailable_preferred();
-        let mounted = index.is_some_and(|i| matches!(self.slots[i], Slot::Mounted { .. }));
-        let banner = match (mounted, occupied) {
-            (true, Some(letter)) => Some(say!(l, "Mounted; {letter}: is in use by Windows or another disk and stays preferred unless you pick another here. Changes apply after you unmount and mount it again.", "Montado; {letter}: está ocupada por Windows u otro disco y sigue como preferida salvo que elijas otra aquí. Los cambios se aplican al desmontar y volver a montar.")),
-            (true, None) => Some(l.pick("This disk is mounted. Changes apply after you unmount it and mount it again.", "Este disco está montado. Los cambios se aplicarán al desmontarlo y volver a montarlo.").to_owned()),
-            (false, Some(letter)) => Some(say!(l, "{letter}: is in use by Windows or another disk. It stays saved as the preferred letter unless you choose another one here.", "{letter}: está ocupada por Windows u otro disco. Sigue guardada como letra preferida salvo que elijas otra aquí.")),
-            (false, None) => None,
-        };
-        if let Some(banner) = banner {
+        if index.is_some_and(|i| matches!(self.slots[i], Slot::Mounted { .. })) {
             f = f.push(
-                container(text(banner).size(13))
-                    .padding([6, 10])
+                container(text(l.pick("This disk is mounted. Changes apply after you unmount it and mount it again.", "Este disco está montado. Los cambios se aplicarán al desmontarlo y volver a montarlo.")).size(13))
+                    .padding([4, 10])
                     .width(Fill)
                     .style(style::notice(p, false)),
             );
@@ -784,12 +774,18 @@ impl App {
                 .spacing(14),
             )
             .push(auth_section(p, form, l));
-        // One line, so an unexpected long error cannot push the buttons away; the tooltip
-        // has all of it.
+        if let Some(letter) = self.unavailable_preferred() {
+            f = f.push(
+                container(text(say!(l, "{letter}: is in use right now by Windows or another disk. It stays saved as the preferred letter and will not change when you edit other fields; choose another letter here if you want to change it.", "{letter}: está ocupada ahora por Windows u otro disco. Sigue guardada como letra preferida y no cambiará aunque edites otros campos; elige otra letra aquí si quieres cambiarla.")).size(13))
+                    .padding([4, 10])
+                    .width(Fill)
+                    .style(style::notice(p, false)),
+            );
+        }
         if let Some(e) = error {
             f = f.push(
-                container(clipped(p, e.clone(), ellipsis(e).size(13)))
-                    .padding([6, 10])
+                container(text(e).size(13))
+                    .padding([4, 10])
                     .width(Fill)
                     .style(style::notice(p, true)),
             );
@@ -809,7 +805,7 @@ impl App {
         );
         container(f)
             .id(editor_id())
-            .padding([12, 16])
+            .padding([10, 14])
             .width(EDITOR_WIDTH)
             .style(style::surface(p))
     }
