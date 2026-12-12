@@ -2,6 +2,7 @@
 
 use crate::app::*;
 use crate::form::{Field, Form, Method};
+use crate::language::say;
 use crate::style::{self, Kind, Tone};
 use crate::theme::{Mode, Pal};
 use iced::font::Weight;
@@ -10,6 +11,7 @@ use iced::widget::{
     text, text_input,
 };
 use iced::{Element, Fill, Font, Length, alignment::Vertical};
+use netdisk::locale::Language;
 use netdisk::profile::{Auth, Profile};
 use std::fmt;
 
@@ -84,6 +86,7 @@ impl App {
 
     fn header(&self) -> Ui<'_> {
         let p = self.mode.palette();
+        let l = self.lang;
         // Cut-corner disk of the application icon: slanted N, lime status marks.
         let logo = container(
             column![
@@ -103,6 +106,17 @@ impl App {
         .center_x(Length::Fixed(44.0))
         .center_y(Length::Fixed(40.0))
         .style(style::brand(p));
+        let language = |label: &'static str, lang: Language| {
+            let kind = if self.lang == lang {
+                Kind::Selected
+            } else {
+                Kind::Plain
+            };
+            button(text(label).size(13).font(SEMI).center())
+                .padding([5, 12])
+                .style(style::action(p, kind))
+                .on_press(Message::SetLanguage(lang))
+        };
         let switch = |label: &'static str, mode: Mode| {
             let kind = if self.mode == mode {
                 Kind::Selected
@@ -119,17 +133,31 @@ impl App {
                 logo,
                 column![
                     text("NetDisk").size(21).font(BOLD),
-                    spaced(p, "Unidades SSH · SFTP"),
+                    spaced(p, l.pick("SSH · SFTP drives", "Unidades SSH · SFTP")),
                 ]
                 .spacing(1),
                 Space::with_width(Fill),
-                spaced(p, "Tema"),
+                spaced(p, l.pick("Language", "Idioma")),
                 container(
-                    row![switch("Claro", Mode::Light), switch("Oscuro", Mode::Dark)].spacing(2)
+                    row![
+                        language("English", Language::English),
+                        language("Español", Language::Spanish)
+                    ]
+                    .spacing(2)
                 )
                 .padding(3)
                 .style(style::inset(p)),
-                faint(p, "Este equipo", 14),
+                spaced(p, l.pick("Theme", "Tema")),
+                container(
+                    row![
+                        switch(l.pick("Light", "Claro"), Mode::Light),
+                        switch(l.pick("Dark", "Oscuro"), Mode::Dark)
+                    ]
+                    .spacing(2)
+                )
+                .padding(3)
+                .style(style::inset(p)),
+                faint(p, l.pick("This PC", "Este equipo"), 14),
             ]
             .spacing(12)
             .align_y(Vertical::Center),
@@ -142,11 +170,17 @@ impl App {
 
     fn main(&self) -> Ui<'_> {
         let p = self.mode.palette();
+        let l = self.lang;
         let busy = self.pending.is_some();
         let intro = row![
-            text("Mis discos").size(28).font(BOLD),
+            text(l.pick("My disks", "Mis discos")).size(28).font(BOLD),
             Space::with_width(Fill),
-            button_for(p, "Crear disco", Kind::Primary, Some(Message::Create)),
+            button_for(
+                p,
+                l.pick("Create disk", "Crear disco"),
+                Kind::Primary,
+                Some(Message::Create),
+            ),
         ]
         .align_y(Vertical::Center);
         let mut page = Column::new().spacing(16).push(intro);
@@ -155,7 +189,12 @@ impl App {
                 container(
                     row![
                         text(&n.text).size(14).width(Fill),
-                        button_for(p, "Cerrar", Kind::Plain, Some(Message::Dismiss)),
+                        button_for(
+                            p,
+                            l.pick("Close", "Cerrar"),
+                            Kind::Plain,
+                            Some(Message::Dismiss)
+                        ),
                     ]
                     .align_y(Vertical::Center),
                 )
@@ -178,16 +217,24 @@ impl App {
             container(Space::new(7, 7)).style(style::dot(if mounted > 0 { p.ok } else { p.sub })),
             faint(
                 p,
-                format!("{mounted} de {} discos montados", self.slots.len()),
+                say!(
+                    l,
+                    "{mounted} of {} disks mounted",
+                    "{mounted} de {} discos montados",
+                    self.slots.len()
+                ),
                 13
             ),
             Space::with_width(Fill),
             faint(
                 p,
                 if busy {
-                    "Operación en curso…"
+                    l.pick("Operation in progress…", "Operación en curso…")
                 } else {
-                    "Las contraseñas guardadas usan el Administrador de credenciales de Windows."
+                    l.pick(
+                        "Saved passwords use Windows Credential Manager.",
+                        "Las contraseñas guardadas usan el Administrador de credenciales de Windows.",
+                    )
                 },
                 13,
             ),
@@ -213,13 +260,14 @@ impl App {
 
     fn list(&self) -> container::Container<'_, Message> {
         let p = self.mode.palette();
+        let l = self.lang;
         let profiles = self.store.profiles();
         if profiles.is_empty() {
             return container(
                 column![
-                    text("Todavía no hay discos").size(18).font(SEMI),
-                    faint(p, "Crea un disco para montar una carpeta de un servidor SSH como unidad de Windows.", 14),
-                    button_for(p, "Crear disco", Kind::Primary, Some(Message::Create)),
+                    text(l.pick("No disks yet", "Todavía no hay discos")).size(18).font(SEMI),
+                    faint(p, l.pick("Create a disk to mount a folder from an SSH server as a Windows drive.", "Crea un disco para montar una carpeta de un servidor SSH como unidad de Windows."), 14),
+                    button_for(p, l.pick("Create disk", "Crear disco"), Kind::Primary, Some(Message::Create)),
                 ]
                 .spacing(10)
                 .align_x(iced::Center),
@@ -234,6 +282,7 @@ impl App {
 
     fn entry<'a>(&'a self, i: usize, p: &'a Profile) -> Ui<'a> {
         let pal = self.mode.palette();
+        let l = self.lang;
         let (state, tone) = match (&self.slots[i], &self.pending) {
             (
                 _,
@@ -241,21 +290,24 @@ impl App {
                     index,
                     op: Op::Mount { .. },
                 }),
-            ) if *index == i => ("Montando…".to_owned(), Tone::Off),
+            ) if *index == i => (l.pick("Mounting…", "Montando…").to_owned(), Tone::Off),
             (
                 _,
                 Some(Pending {
                     index,
                     op: Op::Unmount,
                 }),
-            ) if *index == i => ("Desmontando…".to_owned(), Tone::On),
+            ) if *index == i => (l.pick("Unmounting…", "Desmontando…").to_owned(), Tone::On),
             (
                 _,
                 Some(Pending {
                     index,
                     op: Op::Reconnect,
                 }),
-            ) if *index == i => ("Reconectando…".to_owned(), Tone::Off),
+            ) if *index == i => (
+                l.pick("Reconnecting…", "Reconectando…").to_owned(),
+                Tone::Off,
+            ),
             (
                 Slot::Lost {
                     profile,
@@ -264,14 +316,18 @@ impl App {
                 },
                 _,
             ) => (
-                format!(
+                say!(
+                    l,
+                    "Disconnected · {}: no connection to the server",
                     "Desconectado · {}: sin conexión con el servidor",
                     profile.letter
                 ),
                 Tone::Warn,
             ),
             (Slot::Lost { profile, .. }, _) => (
-                format!(
+                say!(
+                    l,
+                    "Disconnected · {}: unconfirmed writes",
                     "Desconectado · {}: escrituras sin confirmar",
                     profile.letter
                 ),
@@ -283,23 +339,29 @@ impl App {
                 },
                 _,
             ) => {
-                let mut state = format!("Montado en {}:", profile.letter);
+                let mut state = say!(l, "Mounted on {}:", "Montado en {}:", profile.letter);
                 if profile.letter != *preferred {
-                    state += &format!(" · temporal (preferida {preferred}:)");
+                    state += &say!(
+                        l,
+                        " · temporary (preferred {preferred}:)",
+                        " · temporal (preferida {preferred}:)"
+                    );
                 }
                 if self.has_pending_changes(i) {
-                    state += " · cambios sin aplicar";
+                    state += l.pick(" · changes not applied", " · cambios sin aplicar");
                 }
                 (state, Tone::On)
             }
             (Slot::Unconfirmed { profile }, _) => (
-                format!(
+                say!(
+                    l,
+                    "Unmount not confirmed · {}: may still be mounted",
                     "Desmontaje sin confirmar · {}: puede seguir montada",
                     profile.letter
                 ),
                 Tone::Warn,
             ),
-            (Slot::Idle, _) => ("Sin montar".to_owned(), Tone::Off),
+            (Slot::Idle, _) => (l.pick("Not mounted", "Sin montar").to_owned(), Tone::Off),
         };
         let mounted = matches!(self.slots[i], Slot::Mounted { .. });
         let (tone_fg, _) = style::tone(pal, tone);
@@ -309,9 +371,9 @@ impl App {
             _ => None,
         };
         let access = match p.auth {
-            Auth::Key(_) => "Clave privada",
-            Auth::Saved(_) => "Contraseña guardada",
-            Auth::Ask => "Pedir contraseña",
+            Auth::Key(_) => l.pick("Private key", "Clave privada"),
+            Auth::Saved(_) => l.pick("Saved password", "Contraseña guardada"),
+            Auth::Ask => l.pick("Ask for password", "Pedir contraseña"),
         };
         let ready = self.pending.is_none() && self.prompt.is_none();
         let icon = container(
@@ -366,9 +428,9 @@ impl App {
         let toggle = button_for(
             pal,
             if mounted || lost.is_some() {
-                "Desmontar"
+                l.pick("Unmount", "Desmontar")
             } else {
-                "Montar"
+                l.pick("Mount", "Montar")
             },
             if mounted || lost.is_some() {
                 Kind::Secondary
@@ -382,9 +444,9 @@ impl App {
             button_for(
                 pal,
                 if warned {
-                    "Reconocer y reconectar"
+                    l.pick("Acknowledge and reconnect", "Reconocer y reconectar")
                 } else {
-                    "Reconectar"
+                    l.pick("Reconnect", "Reconectar")
                 },
                 Kind::Primary,
                 ready.then_some(Message::Reconnect(i)),
@@ -392,7 +454,7 @@ impl App {
         });
         let edit = button_for(
             pal,
-            "Editar",
+            l.pick("Edit", "Editar"),
             if self.selected == Some(i) {
                 Kind::Selected
             } else {
@@ -422,11 +484,18 @@ impl App {
 
     fn editor(&self) -> container::Container<'_, Message> {
         let p = self.mode.palette();
+        let l = self.lang;
         let Panel::Edit { index, form, error } = &self.panel else {
             let hint = if self.store.profiles().is_empty() {
-                "Cuando crees un disco podrás configurarlo aquí."
+                l.pick(
+                    "When you create a disk you can configure it here.",
+                    "Cuando crees un disco podrás configurarlo aquí.",
+                )
             } else {
-                "Selecciona Editar en un disco o crea uno nuevo."
+                l.pick(
+                    "Select Edit on a disk or create a new one.",
+                    "Selecciona Editar en un disco o crea uno nuevo.",
+                )
             };
             return container(faint(p, hint, 14))
                 .padding(28)
@@ -435,28 +504,37 @@ impl App {
         };
         let fresh = index.is_none();
         let submit_label = if fresh {
-            "Crear disco"
+            l.pick("Create disk", "Crear disco")
         } else {
-            "Guardar cambios"
+            l.pick("Save changes", "Guardar cambios")
         };
         let mut f = Column::new().spacing(12);
         f = f.push(
             row![
                 column![
-                    spaced(p, "Configuración"),
-                    text(if fresh { "Crear disco" } else { "Editar disco" })
-                        .size(23)
-                        .font(SEMI),
+                    spaced(p, l.pick("Settings", "Configuración")),
+                    text(if fresh {
+                        l.pick("Create disk", "Crear disco")
+                    } else {
+                        l.pick("Edit disk", "Editar disco")
+                    })
+                    .size(23)
+                    .font(SEMI),
                 ]
                 .spacing(2)
                 .width(Fill),
-                button_for(p, "Cerrar", Kind::Plain, Some(Message::Close)),
+                button_for(
+                    p,
+                    l.pick("Close", "Cerrar"),
+                    Kind::Plain,
+                    Some(Message::Close)
+                ),
             ]
             .align_y(Vertical::Center),
         );
         if index.is_some_and(|i| matches!(self.slots[i], Slot::Mounted { .. })) {
             f = f.push(
-                container(text("Este disco está montado. Los cambios se aplicarán al desmontarlo y volver a montarlo.").size(14))
+                container(text(l.pick("This disk is mounted. Changes apply after you unmount it and mount it again.", "Este disco está montado. Los cambios se aplicarán al desmontarlo y volver a montarlo.")).size(14))
                     .padding([10, 12])
                     .width(Fill)
                     .style(style::notice(p, false)),
@@ -470,13 +548,19 @@ impl App {
                 row![
                     labeled(
                         p,
-                        "Nombre",
-                        input(p, "Ej. Proyectos", &form.name, Field::Name).id(NAME_INPUT)
+                        l.pick("Name", "Nombre"),
+                        input(
+                            p,
+                            l.pick("e.g. Projects", "Ej. Proyectos"),
+                            &form.name,
+                            Field::Name
+                        )
+                        .id(NAME_INPUT)
                     )
                     .width(Fill),
                     labeled(
                         p,
-                        "Unidad",
+                        l.pick("Drive", "Unidad"),
                         pick_list(letters, form.letter.map(Letter), |l| Message::Letter(l.0))
                             .width(Fill)
                             .padding(10)
@@ -491,30 +575,40 @@ impl App {
                 row![
                     labeled(
                         p,
-                        "Servidor (IP)",
+                        l.pick("Server (IP)", "Servidor (IP)"),
                         input(p, "192.168.1.24", &form.host, Field::Host)
                     )
                     .width(Fill),
-                    labeled(p, "Puerto", input(p, "22", &form.port, Field::Port)).width(104),
+                    labeled(
+                        p,
+                        l.pick("Port", "Puerto"),
+                        input(p, "22", &form.port, Field::Port)
+                    )
+                    .width(104),
                 ]
                 .spacing(14),
             )
             .push(
                 row![
-                    labeled(p, "Usuario SSH", input(p, "dev", &form.user, Field::User)).width(Fill),
                     labeled(
                         p,
-                        "Carpeta remota",
-                        input(p, "/datos", &form.root, Field::Root)
+                        l.pick("SSH user", "Usuario SSH"),
+                        input(p, "dev", &form.user, Field::User)
+                    )
+                    .width(Fill),
+                    labeled(
+                        p,
+                        l.pick("Remote folder", "Carpeta remota"),
+                        input(p, l.pick("/data", "/datos"), &form.root, Field::Root)
                     )
                     .width(Fill),
                 ]
                 .spacing(14),
             )
-            .push(auth_section(p, form));
-        if let Some(l) = self.unavailable_preferred() {
+            .push(auth_section(p, form, l));
+        if let Some(letter) = self.unavailable_preferred() {
             f = f.push(
-                container(text(format!("{l}: está ocupada ahora por Windows u otro disco. Sigue guardada como letra preferida y no cambiará aunque edites otros campos; elige otra letra aquí si quieres cambiarla.")).size(14))
+                container(text(say!(l, "{letter}: is in use right now by Windows or another disk. It stays saved as the preferred letter and will not change when you edit other fields; choose another letter here if you want to change it.", "{letter}: está ocupada ahora por Windows u otro disco. Sigue guardada como letra preferida y no cambiará aunque edites otros campos; elige otra letra aquí si quieres cambiarla.")).size(14))
                     .padding([8, 12])
                     .width(Fill)
                     .style(style::notice(p, false)),
@@ -531,7 +625,12 @@ impl App {
         f = f.push(
             row![
                 Space::with_width(Fill),
-                button_for(p, "Cancelar", Kind::Secondary, Some(Message::Close)),
+                button_for(
+                    p,
+                    l.pick("Cancel", "Cancelar"),
+                    Kind::Secondary,
+                    Some(Message::Close)
+                ),
                 button_for(p, submit_label, Kind::Primary, Some(Message::Submit)),
             ]
             .spacing(10),
@@ -544,11 +643,12 @@ impl App {
 
     fn modal<'a>(&'a self, prompt: &'a Prompt) -> Ui<'a> {
         let p = self.mode.palette();
+        let l = self.lang;
         let card: Ui<'a> = match prompt {
             Prompt::Secret { profile, input, .. } => {
                 let ask = matches!(profile.auth, Auth::Ask);
-                let label = if ask { "Contraseña SSH" } else { "Frase de la clave (opcional)" };
-                let hint = if ask { "Se solicitará en cada montaje y no se guardará." } else { "Déjala vacía si la clave no tiene frase. No se guardará." };
+                let label = if ask { l.pick("SSH password", "Contraseña SSH") } else { l.pick("Key passphrase (optional)", "Frase de la clave (opcional)") };
+                let hint = if ask { l.pick("It will be requested at every mount and will not be saved.", "Se solicitará en cada montaje y no se guardará.") } else { l.pick("Leave it empty if the key has no passphrase. It will not be saved.", "Déjala vacía si la clave no tiene frase. No se guardará.") };
                 let field = text_input("", input.as_str())
                     .secure(true)
                     .id(PROMPT_INPUT)
@@ -557,12 +657,12 @@ impl App {
                     .padding(10)
                     .style(style::input(p));
                 column![
-                    text(format!("Montar {} ({}:)", profile.name, profile.letter)).size(23).font(SEMI),
+                    text(say!(l, "Mount {} ({}:)", "Montar {} ({}:)", profile.name, profile.letter)).size(23).font(SEMI),
                     container(text(format!("{} · {}", address(profile), profile.root)).size(13).font(Font::MONOSPACE))
                         .padding([8, 12]).width(Fill).style(style::notice(p, false)),
                     labeled(p, label, field),
                     faint(p, hint, 13),
-                    buttons(p, "Cancelar", "Montar", Message::PromptCancel, (!(ask && input.is_empty())).then_some(Message::PromptSubmit)),
+                    buttons(p, l.pick("Cancel", "Cancelar"), l.pick("Mount", "Montar"), Message::PromptCancel, (!(ask && input.is_empty())).then_some(Message::PromptSubmit)),
                 ]
                 .spacing(12)
                 .into()
@@ -572,17 +672,17 @@ impl App {
                     .mounted_profile(disks[*asked])
                     .map_or_else(String::new, |p| format!("{} ({}:)", p.name, p.letter));
                 let (title, detail) = match purpose {
-                    Purpose::Unmount => (format!("¿Desmontar {label}?"), "La unidad dejará de estar disponible en este equipo."),
-                    Purpose::Reconnect => (format!("¿Desmontar {label} para reconectar?"), "Se libera la conexión anterior y después se vuelve a montar el disco."),
-                    Purpose::Quit => (format!("¿Desmontar {label} y cerrar NetDisk?"), "NetDisk no se cierra ni desmonta nada hasta que confirmes todos los discos."),
+                    Purpose::Unmount => (say!(l, "Unmount {label}?", "¿Desmontar {label}?"), l.pick("The drive will no longer be available on this PC.", "La unidad dejará de estar disponible en este equipo.")),
+                    Purpose::Reconnect => (say!(l, "Unmount {label} to reconnect?", "¿Desmontar {label} para reconectar?"), l.pick("The previous connection is released, then the disk is mounted again.", "Se libera la conexión anterior y después se vuelve a montar el disco.")),
+                    Purpose::Quit => (say!(l, "Unmount {label} and exit NetDisk?", "¿Desmontar {label} y cerrar NetDisk?"), l.pick("NetDisk will not exit or unmount anything until you confirm every disk.", "NetDisk no se cierra ni desmonta nada hasta que confirmes todos los discos.")),
                 };
-                let progress = (disks.len() > 1).then(|| faint(p, format!("Disco {} de {}", asked + 1, disks.len()), 13));
+                let progress = (disks.len() > 1).then(|| faint(p, say!(l, "Disk {} of {}", "Disco {} de {}", asked + 1, disks.len()), 13));
                 column![
                     text(title).size(23).font(SEMI),
                     text(detail).size(14),
                 ]
                 .push_maybe(progress)
-                .push(buttons(p, "No", "Sí", Message::PromptCancel, Some(Message::ConsentYes)))
+                .push(buttons(p, l.pick("No", "No"), l.pick("Yes", "Sí"), Message::PromptCancel, Some(Message::ConsentYes)))
                 .spacing(12)
                 .into()
             }
@@ -591,14 +691,14 @@ impl App {
                 let letters: Vec<Letter> = self.alternatives(*index).into_iter().map(Letter).collect();
                 let none = letters.is_empty();
                 let mut card = column![
-                    text(format!("La unidad {}: no está disponible", profile.letter)).size(23).font(SEMI),
-                    text(format!("«{}» está configurado en {}:, pero esa letra la usa ahora Windows u otro disco. Puedes montarlo en otra letra solo esta vez: {}: seguirá guardada como preferida y NetDisk la volverá a usar cuando esté libre.", profile.name, profile.letter, profile.letter)).size(14),
+                    text(say!(l, "Drive {}: is not available", "La unidad {}: no está disponible", profile.letter)).size(23).font(SEMI),
+                    text(say!(l, "“{}” is configured on {}:, but Windows or another disk is using that letter right now. You can mount it on another letter just this once: {}: stays saved as the preferred one and NetDisk will use it again when it is free.", "«{}» está configurado en {}:, pero esa letra la usa ahora Windows u otro disco. Puedes montarlo en otra letra solo esta vez: {}: seguirá guardada como preferida y NetDisk la volverá a usar cuando esté libre.", profile.name, profile.letter, profile.letter)).size(14),
                 ]
                 .spacing(12);
                 if *manual {
                     card = card.push(labeled(
                         p,
-                        "Letra alternativa",
+                        l.pick("Alternative letter", "Letra alternativa"),
                         pick_list(letters, choice.map(Letter), |l| Message::ConflictPick(l.0))
                             .width(Fill)
                             .padding(10)
@@ -609,27 +709,27 @@ impl App {
                 if let Some(e) = error {
                     card = card.push(container(text(e).size(14)).padding([8, 12]).width(Fill).style(style::notice(p, true)));
                 } else if none {
-                    card = card.push(container(text(NO_LETTERS).size(14)).padding([8, 12]).width(Fill).style(style::notice(p, true)));
+                    card = card.push(container(text(no_letters(l)).size(14)).padding([8, 12]).width(Fill).style(style::notice(p, true)));
                 }
                 let mut actions = row![
                     Space::with_width(Fill),
-                    button_for(p, "Cancelar", Kind::Secondary, Some(Message::PromptCancel)),
+                    button_for(p, l.pick("Cancel", "Cancelar"), Kind::Secondary, Some(Message::PromptCancel)),
                 ]
                 .spacing(10);
                 actions = if *manual {
-                    actions.push(button_for(p, "Montar en esta letra", Kind::Primary, choice.map(|_| Message::PromptSubmit)))
+                    actions.push(button_for(p, l.pick("Mount on this letter", "Montar en esta letra"), Kind::Primary, choice.map(|_| Message::PromptSubmit)))
                 } else {
                     actions
-                        .push(button_for(p, "Asignar manualmente", Kind::Secondary, (!none).then_some(Message::ConflictManual)))
-                        .push(button_for(p, "Autoasignar", Kind::Primary, (!none).then_some(Message::ConflictAuto)))
+                        .push(button_for(p, l.pick("Assign manually", "Asignar manualmente"), Kind::Secondary, (!none).then_some(Message::ConflictManual)))
+                        .push(button_for(p, l.pick("Auto-assign", "Autoasignar"), Kind::Primary, (!none).then_some(Message::ConflictAuto)))
                 };
                 card.push(actions).into()
             }
             Prompt::Trust { profile, fingerprint, .. } => column![
-                text("¿Confiar en este servidor?").size(23).font(SEMI),
-                text(format!("NetDisk no reconoce la huella de {}. Comprueba que coincide con la del servidor antes de continuar.", address(profile))).size(14),
+                text(l.pick("Trust this server?", "¿Confiar en este servidor?")).size(23).font(SEMI),
+                text(say!(l, "NetDisk does not recognize the fingerprint of {}. Check that it matches the server's before continuing.", "NetDisk no reconoce la huella de {}. Comprueba que coincide con la del servidor antes de continuar.", address(profile))).size(14),
                 container(text(fingerprint).size(14).font(Font::MONOSPACE)).padding([8, 12]).width(Fill).style(style::notice(p, false)),
-                buttons(p, "Cancelar", "Confiar y montar", Message::PromptCancel, Some(Message::TrustAccept)),
+                buttons(p, l.pick("Cancel", "Cancelar"), l.pick("Trust and mount", "Confiar y montar"), Message::PromptCancel, Some(Message::TrustAccept)),
             ]
             .spacing(12)
             .into(),
@@ -674,7 +774,7 @@ fn input<'a>(
         .style(style::input(p))
 }
 
-fn auth_section(p: Pal, form: &Form) -> Ui<'_> {
+fn auth_section(p: Pal, form: &Form, l: Language) -> Ui<'_> {
     let tab = |label: &'static str, method| {
         let kind = if form.method == method {
             Kind::Selected
@@ -685,8 +785,8 @@ fn auth_section(p: Pal, form: &Form) -> Ui<'_> {
     };
     let methods = container(
         row![
-            tab("Contraseña", Method::Password),
-            tab("Clave privada", Method::Key)
+            tab(l.pick("Password", "Contraseña"), Method::Password),
+            tab(l.pick("Private key", "Clave privada"), Method::Key)
         ]
         .spacing(4),
     )
@@ -695,21 +795,30 @@ fn auth_section(p: Pal, form: &Form) -> Ui<'_> {
     let detail: Ui<'_> = match form.method {
         Method::Password => {
             let mut c = column![
-                checkbox("Guardar contraseña en Windows", form.save)
-                    .on_toggle(Message::SaveToggled)
-                    .style(style::check(p))
+                checkbox(
+                    l.pick("Save password in Windows", "Guardar contraseña en Windows"),
+                    form.save
+                )
+                .on_toggle(Message::SaveToggled)
+                .style(style::check(p))
             ]
             .spacing(8);
             if form.save {
                 let hint = if form.has_saved_password() {
-                    "Déjala vacía para conservar la contraseña guardada."
+                    l.pick(
+                        "Leave it empty to keep the saved password.",
+                        "Déjala vacía para conservar la contraseña guardada.",
+                    )
                 } else {
-                    "Se guardará en el Administrador de credenciales de Windows."
+                    l.pick(
+                        "It will be saved in Windows Credential Manager.",
+                        "Se guardará en el Administrador de credenciales de Windows.",
+                    )
                 };
                 c = c
                     .push(labeled(
                         p,
-                        "Contraseña SSH",
+                        l.pick("SSH password", "Contraseña SSH"),
                         text_input("", form.password.as_str())
                             .secure(true)
                             .on_input(|s| Message::Password(Secret::new(s)))
@@ -721,7 +830,10 @@ fn auth_section(p: Pal, form: &Form) -> Ui<'_> {
             } else {
                 c = c.push(faint(
                     p,
-                    "Se pedirá la contraseña cada vez que montes este disco.",
+                    l.pick(
+                        "You will be asked for the password each time you mount this disk.",
+                        "Se pedirá la contraseña cada vez que montes este disco.",
+                    ),
                     13,
                 ));
             }
@@ -735,17 +847,21 @@ fn auth_section(p: Pal, form: &Form) -> Ui<'_> {
                 .unwrap_or_default();
             column![
                 row![
-                    labeled(p, "Ruta de la clave privada", text_input("Selecciona un archivo", &shown).padding(10).style(style::input(p))).width(Fill),
-                    column![Space::with_height(Fill), button_for(p, "Examinar…", Kind::Secondary, Some(Message::PickKey))].height(66),
+                    labeled(p, l.pick("Private key path", "Ruta de la clave privada"), text_input(l.pick("Select a file", "Selecciona un archivo"), &shown).padding(10).style(style::input(p))).width(Fill),
+                    column![Space::with_height(Fill), button_for(p, l.pick("Browse…", "Examinar…"), Kind::Secondary, Some(Message::PickKey))].height(66),
                 ]
                 .spacing(10),
-                faint(p, "Solo se guarda la ruta, no el contenido del archivo. La frase de la clave se pide al montar.", 13),
+                faint(p, l.pick("Only the path is saved, not the file's contents. The key passphrase is requested when mounting.", "Solo se guarda la ruta, no el contenido del archivo. La frase de la clave se pide al montar."), 13),
             ]
             .spacing(8)
             .into()
         }
     };
-    column![spaced(p, "Autenticación"), methods, detail]
-        .spacing(10)
-        .into()
+    column![
+        spaced(p, l.pick("Authentication", "Autenticación")),
+        methods,
+        detail
+    ]
+    .spacing(10)
+    .into()
 }

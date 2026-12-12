@@ -4,6 +4,7 @@
 
 mod app;
 mod form;
+mod language;
 mod style;
 #[cfg(test)]
 mod tests;
@@ -13,8 +14,17 @@ mod view;
 
 use app::App;
 use iced::{Size, window};
+use netdisk::locale::{self, Language};
 use netdisk::profile::Store;
 use netdisk::remote::MountFn;
+
+/// Reads the remembered language (English when there is none) and makes it the backend's
+/// language. Call it before loading the disks, so even their errors speak it. Never writes.
+pub fn init_language() -> Language {
+    let lang = language::Preference::in_local_app_data(std::env::var_os("LOCALAPPDATA")).load();
+    locale::set_current(lang);
+    lang
+}
 
 pub fn run(store: Store, mount: MountFn) -> iced::Result {
     iced::application("NetDisk", App::update, App::view)
@@ -30,8 +40,13 @@ pub fn run(store: Store, mount: MountFn) -> iced::Result {
         })
         .run_with(move || {
             let theme = theme::Preference::in_local_app_data(std::env::var_os("LOCALAPPDATA"));
-            App::new(store, mount)
+            let language =
+                language::Preference::in_local_app_data(std::env::var_os("LOCALAPPDATA"));
+            let app = App::new(store, mount)
                 .with_theme(theme)
-                .with_tray(tray::Tray::start())
+                .with_language(language);
+            // The tray starts in the language the panel shows.
+            let lang = app.lang;
+            app.with_tray(tray::Tray::start(lang))
         })
 }

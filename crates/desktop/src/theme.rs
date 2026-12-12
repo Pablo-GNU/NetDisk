@@ -3,6 +3,7 @@
 //! writes, and an unavailable folder only means the choice is not remembered.
 
 use iced::{Color, color};
+use netdisk::locale::Language;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
@@ -157,12 +158,22 @@ impl Preference {
             .unwrap_or_default()
     }
 
-    pub fn save(&self, mode: Mode) -> Result<(), String> {
-        let path = self.0.as_deref().ok_or(
-            "No se encontró la carpeta LOCALAPPDATA: el tema no se recordará al reiniciar.",
-        )?;
-        write(path, mode)
-            .map_err(|e| format!("No se pudo recordar el tema en {}: {e}", path.display()))
+    pub fn save(&self, mode: Mode, lang: Language) -> Result<(), String> {
+        let path = self.0.as_deref().ok_or_else(|| {
+            lang.pick(
+                "The LOCALAPPDATA folder was not found: the theme will not be remembered after a restart.",
+                "No se encontró la carpeta LOCALAPPDATA: el tema no se recordará al reiniciar.",
+            )
+            .to_owned()
+        })?;
+        write(path, mode).map_err(|e| {
+            crate::language::say!(
+                lang,
+                "Could not remember the theme in {}: {e}",
+                "No se pudo recordar el tema en {}: {e}",
+                path.display()
+            )
+        })
     }
 }
 

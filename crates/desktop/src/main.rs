@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
+use netdisk::locale::{Language, current, tr};
 use netdisk::profile::{Auth, Profile, Store};
 use std::sync::Arc;
 
@@ -68,7 +69,12 @@ impl Owned {
                     let _ = ready_tx.send(Err(e));
                 }
             })
-            .map_err(|e| lost(format!("No se pudo iniciar el montaje: {e}")))?;
+            .map_err(|e| {
+                lost(format!(
+                    "{}: {e}",
+                    tr("Could not start the mount", "No se pudo iniciar el montaje")
+                ))
+            })?;
         let mut guard = Self {
             lost: None,
             stop: Some(stop),
@@ -81,7 +87,13 @@ impl Owned {
                 Ok(guard)
             }
             Ok(Err(e)) => Err(e),
-            Err(_) => Err(lost("El montaje terminó de forma inesperada.".to_owned())),
+            Err(_) => Err(lost(
+                tr(
+                    "The mount ended unexpectedly.",
+                    "El montaje terminó de forma inesperada.",
+                )
+                .to_owned(),
+            )),
         }
     }
 }
@@ -99,8 +111,11 @@ impl Mount for Owned {
         match ended {
             Ok(result) if joined => result,
             _ => Teardown::Unconfirmed(
-                "el hilo del montaje terminó de forma inesperada; la unidad puede seguir presente"
-                    .into(),
+                tr(
+                    "the mount thread ended unexpectedly; the drive may still be present",
+                    "el hilo del montaje terminó de forma inesperada; la unidad puede seguir presente",
+                )
+                .into(),
             ),
         }
     }
@@ -140,20 +155,70 @@ fn mount_remote(
 /// `%LOCALAPPDATA%\NetDisk`, created when missing. Inherits the user-only ACL of the
 /// local profile.
 fn app_dir(local_app_data: Option<OsString>) -> Result<PathBuf, String> {
-    let base = PathBuf::from(local_app_data.ok_or("No se encontró la carpeta LOCALAPPDATA.")?);
+    let base = PathBuf::from(local_app_data.ok_or(tr(
+        "The LOCALAPPDATA folder was not found.",
+        "No se encontró la carpeta LOCALAPPDATA.",
+    ))?);
     if !base.is_absolute() {
-        return Err("LOCALAPPDATA no es una ruta absoluta.".into());
+        return Err(tr(
+            "LOCALAPPDATA is not an absolute path.",
+            "LOCALAPPDATA no es una ruta absoluta.",
+        )
+        .into());
     }
     let dir = base.join("NetDisk");
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("No se pudo crear {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        format!(
+            "{} {}: {e}",
+            tr("Could not create", "No se pudo crear"),
+            dir.display()
+        )
+    })?;
     Ok(dir)
 }
 
+/// Why WinFsp cannot be used. Language-neutral, so a failure remembered for the whole
+/// process is still described in whatever language is chosen when it is reported.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WinfspError {
+    Missing,
+    NotAbsolute,
+    Load(PathBuf),
+}
+
+impl WinfspError {
+    fn describe(&self, lang: Language) -> String {
+        match self {
+            Self::Missing => lang
+                .pick(
+                    "WinFsp is not installed. Install it from https://winfsp.dev and restart NetDisk.",
+                    "WinFsp no está instalado. Instálalo desde https://winfsp.dev y reinicia NetDisk.",
+                )
+                .into(),
+            Self::NotAbsolute => lang
+                .pick(
+                    "The WinFsp install path is not absolute.",
+                    "La ruta de instalación de WinFsp no es absoluta.",
+                )
+                .into(),
+            Self::Load(dll) => match lang {
+                Language::English => format!(
+                    "Could not load WinFsp from {}. Reinstall WinFsp.",
+                    dll.display()
+                ),
+                Language::Spanish => format!(
+                    "No se pudo cargar WinFsp desde {}. Reinstala WinFsp.",
+                    dll.display()
+                ),
+            },
+        }
+    }
+}
+
 /// Full path of the WinFsp DLL inside an installation directory.
-fn dll_in(install_dir: &Path) -> Result<PathBuf, String> {
+fn dll_in(install_dir: &Path) -> Result<PathBuf, WinfspError> {
     if !install_dir.is_absolute() {
-        return Err("La ruta de instalación de WinFsp no es absoluta.".into());
+        return Err(WinfspError::NotAbsolute);
     }
     Ok(install_dir.join("bin").join(WINFSP_DLL))
 }
@@ -217,15 +282,19 @@ fn program_files_x86() -> Option<PathBuf> {
 /// plus `LOAD_LIBRARY_SEARCH_*` flags keep the current directory and `PATH` out of it;
 /// the delay-load stub then finds the module already loaded.
 fn load_winfsp() -> Result<(), String> {
+    load_winfsp_once().map_err(|e| e.describe(current()))
+}
+
+fn load_winfsp_once() -> Result<(), WinfspError> {
     use windows_sys::Win32::System::LibraryLoader::{
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
     };
-    static LOADED: OnceLock<Result<(), String>> = OnceLock::new();
+    static LOADED: OnceLock<Result<(), WinfspError>> = OnceLock::new();
     LOADED
         .get_or_init(|| {
             let dir = registry_install_dir()
                 .or_else(|| program_files_x86().map(|p| p.join("WinFsp")))
-                .ok_or("WinFsp no está instalado. Instálalo desde https://winfsp.dev y reinicia NetDisk.")?;
+                .ok_or(WinfspError::Missing)?;
             let dll = dll_in(&dir)?;
             let path = wide(&dll.to_string_lossy());
             let module = unsafe {
@@ -236,10 +305,7 @@ fn load_winfsp() -> Result<(), String> {
                 )
             };
             if module.is_null() {
-                return Err(format!(
-                    "No se pudo cargar WinFsp desde {}. Reinstala WinFsp.",
-                    dll.display()
-                ));
+                return Err(WinfspError::Load(dll));
             }
             Ok(())
         })
@@ -296,15 +362,27 @@ fn fail(text: &str) -> ! {
 }
 
 fn main() {
+    // Before anything that can fail, so even startup errors speak the remembered language.
+    netdisk_desktop::init_language();
     let store = state_dir()
         .and_then(|dir| Store::load(dir.join("profiles.json")))
         .unwrap_or_else(|e| {
             fail(&format!(
-                "No se pudo abrir la configuración de NetDisk.\n\n{e}"
+                "{}\n\n{e}",
+                tr(
+                    "Could not open the NetDisk configuration.",
+                    "No se pudo abrir la configuración de NetDisk."
+                )
             ))
         });
     if let Err(e) = netdisk_desktop::run(store, mount) {
-        fail(&format!("NetDisk se cerró con un error.\n\n{e}"));
+        fail(&format!(
+            "{}\n\n{e}",
+            tr(
+                "NetDisk closed with an error.",
+                "NetDisk se cerró con un error."
+            )
+        ));
     }
 }
 
@@ -396,7 +474,7 @@ mod tests {
         }
         let guard = Owned::start(|| Ok::<_, MountError>(Panics), MountError::Failed).unwrap();
         assert!(
-            matches!(Box::new(guard).release(), Teardown::Unconfirmed(t) if t.contains("inesperada"))
+            matches!(Box::new(guard).release(), Teardown::Unconfirmed(t) if t.contains("unexpectedly"))
         );
     }
 
@@ -412,7 +490,7 @@ mod tests {
     #[test]
     fn startup_panic_becomes_an_error() {
         let result = Owned::start::<Probe, _>(|| panic!("boom"), MountError::Failed);
-        assert!(matches!(result, Err(MountError::Failed(t)) if t.contains("inesperada")));
+        assert!(matches!(result, Err(MountError::Failed(t)) if t.contains("unexpectedly")));
     }
 
     struct Flagged(netdisk::remote::LostFlag);
@@ -460,6 +538,50 @@ mod tests {
         assert_eq!(dir, base.join("NetDisk"));
         assert!(dir.is_dir());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_cached_winfsp_failure_is_described_in_the_language_asked_for_each_time() {
+        use netdisk::locale::Language::{English, Spanish};
+        let dll = Path::new(r"C:\synthetic\WinFsp\bin").join(WINFSP_DLL);
+        let failures = [
+            WinfspError::Missing,
+            WinfspError::NotAbsolute,
+            WinfspError::Load(dll.clone()),
+        ];
+        for failure in &failures {
+            // The same stored failure, described again after the language changed.
+            let (en, es) = (failure.describe(English), failure.describe(Spanish));
+            assert_ne!(en, es);
+            assert_eq!(failure.describe(English), en);
+        }
+        assert_eq!(
+            failures[0].describe(English),
+            "WinFsp is not installed. Install it from https://winfsp.dev and restart NetDisk."
+        );
+        assert!(
+            failures[0]
+                .describe(Spanish)
+                .starts_with("WinFsp no está instalado.")
+        );
+        assert_eq!(
+            failures[2].describe(English),
+            format!(
+                "Could not load WinFsp from {}. Reinstall WinFsp.",
+                dll.display()
+            )
+        );
+        assert_eq!(
+            failures[2].describe(Spanish),
+            format!(
+                "No se pudo cargar WinFsp desde {}. Reinstala WinFsp.",
+                dll.display()
+            )
+        );
+        assert!(matches!(
+            dll_in(Path::new("WinFsp")),
+            Err(WinfspError::NotAbsolute)
+        ));
     }
 
     #[test]

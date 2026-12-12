@@ -2,11 +2,13 @@
 //! effects are the `Task`s returned by `update`, which tests never run.
 
 use crate::form::{Field, Form, LETTERS, Method};
+use crate::language::{self, say};
 use crate::theme::{Mode, Preference};
 use crate::tray::{Action, Snapshot, Tray};
 use iced::futures::channel::{mpsc::UnboundedReceiver, oneshot};
 use iced::widget::text_input;
 use iced::{Subscription, Task, keyboard, window};
+use netdisk::locale::{self, Language};
 use netdisk::profile::{Auth, Profile, Store};
 use netdisk::remote::{Mount, MountError, MountFn, Teardown};
 use std::fmt;
@@ -109,6 +111,8 @@ pub enum Message {
     Dismiss,
     /// Header switch: show this theme and remember it.
     SetTheme(Mode),
+    /// Header switch: show this language, tell the backend and remember it.
+    SetLanguage(Language),
     Escape,
     Focus(bool),
 }
@@ -249,6 +253,11 @@ pub struct App {
     pub(crate) drives: fn() -> u32,
     pub(crate) mode: Mode,
     theme_file: Preference,
+    /// Language every text of the panel, the tray and the notices is written in.
+    pub(crate) lang: Language,
+    language_file: language::Preference,
+    /// Tells the backend which language to use; tests replace it so they never touch the global.
+    pub(crate) publish_language: fn(Language),
 }
 
 impl App {
@@ -274,6 +283,9 @@ impl App {
             drives: logical_drives,
             mode: Mode::default(),
             theme_file: Preference::unavailable(),
+            lang: Language::default(),
+            language_file: language::Preference::unavailable(),
+            publish_language: locale::set_current,
         };
         if !app.slots.is_empty() {
             app.open(0);
@@ -285,6 +297,14 @@ impl App {
     pub(crate) fn with_theme(mut self, file: Preference) -> Self {
         self.mode = file.load();
         self.theme_file = file;
+        self
+    }
+
+    /// Starts with the remembered language. Only reads: nothing is written until the user
+    /// switches. The backend's language is set earlier, by `init_language`.
+    pub(crate) fn with_language(mut self, file: language::Preference) -> Self {
+        self.lang = file.load();
+        self.language_file = file;
         self
     }
 
@@ -320,7 +340,9 @@ impl App {
                 (self, Task::run(actions, Message::Tray))
             }
             Err(why) => {
-                self.fail(format!(
+                self.fail(say!(
+                    self.lang,
+                    "Could not create the notification area icon ({why}). Closing the window will exit NetDisk, asking for confirmation before unmounting.",
                     "No se pudo crear el icono de la bandeja del sistema ({why}). Cerrar la ventana saldrá de NetDisk, pidiendo confirmación antes de desmontar."
                 ));
                 (self, Task::none())
@@ -336,6 +358,7 @@ impl App {
         let mut snapshot = Snapshot {
             has_mounts: (0..self.slots.len()).any(|i| self.holds_guard(i)),
             can_quit: idle,
+            language: self.lang,
             ..Snapshot::default()
         };
         if !idle {
@@ -507,7 +530,22 @@ impl App {
         self.mode = mode;
         // The switch always applies; if it cannot be remembered, say so, but never over
         // the notices that explain how a shutdown ended.
-        if let Err(why) = self.theme_file.save(mode)
+        if let Err(why) = self.theme_file.save(mode, self.lang)
+            && !self.closing
+        {
+            self.info(why);
+        }
+    }
+
+    fn set_language(&mut self, lang: Language) {
+        if self.lang == lang {
+            return;
+        }
+        self.lang = lang;
+        (self.publish_language)(lang);
+        // The switch always applies; if it cannot be remembered, say so, but never over
+        // the notices that explain how a shutdown ended.
+        if let Err(why) = self.language_file.save(lang)
             && !self.closing
         {
             self.info(why);
@@ -583,7 +621,7 @@ impl App {
             Message::Method(m) => self.edit(|f| f.method = m),
             Message::SaveToggled(on) => self.edit(|f| f.save = on),
             Message::Password(s) => self.edit(|f| f.password = s.0),
-            Message::PickKey => return Task::perform(pick_key(), Message::KeyPicked),
+            Message::PickKey => return Task::perform(pick_key(self.lang), Message::KeyPicked),
             Message::KeyPicked(path) => self.edit(|f| f.keyfile = path.or(f.keyfile.take())),
             Message::Submit => self.submit(),
             Message::Toggle(i) => return self.toggle(i),
@@ -619,6 +657,7 @@ impl App {
             Message::Repaint => self.repaint = !self.repaint,
             Message::Dismiss => self.notice = None,
             Message::SetTheme(mode) => self.set_theme(mode),
+            Message::SetLanguage(lang) => self.set_language(lang),
             Message::Focus(next) => {
                 return if next {
                     iced::widget::focus_next()
@@ -646,14 +685,21 @@ impl App {
             return self.edit(|f| f.letter = Some(letter));
         }
         if let Panel::Edit { error, .. } = &mut self.panel {
-            *error = Some(unavailable(letter));
+            *error = Some(unavailable(self.lang, letter));
         }
     }
 
     fn create(&mut self) -> Task<Message> {
         let free = self.free_letters(None);
         if free.is_empty() {
-            self.fail("No quedan letras de unidad disponibles.");
+            self.fail(
+                self.lang
+                    .pick(
+                        "No drive letters are available.",
+                        "No quedan letras de unidad disponibles.",
+                    )
+                    .to_owned(),
+            );
             return Task::none();
         }
         self.selected = None;
@@ -672,9 +718,10 @@ impl App {
         let index = *index;
         // The list the user chose from may be stale: check the letter again.
         let choices = self.letter_choices(index);
-        let saved = form.submit().and_then(|(profile, password)| {
+        let lang = self.lang;
+        let saved = form.submit(lang).and_then(|(profile, password)| {
             if !choices.contains(&profile.letter) {
-                return Err(unavailable(profile.letter));
+                return Err(unavailable(lang, profile.letter));
             }
             self.store
                 .save(index, profile, password.as_ref().map(|p| p.as_str()))
@@ -688,18 +735,18 @@ impl App {
                 self.open(i);
                 let name = self.store.profiles()[i].name.clone();
                 if self.has_pending_changes(i) {
-                    self.info(format!(
+                    self.info(say!(
+                        lang,
+                        "{name} is still mounted with the previous configuration. Unmount it and mount it again to apply the changes.",
                         "{name} sigue montado con la configuración anterior. Desmóntalo y vuelve a montarlo para aplicar los cambios."
                     ));
                 } else {
-                    self.info(format!(
-                        "{name} · {}",
-                        if index.is_some() {
-                            "Cambios guardados"
-                        } else {
-                            "Disco creado"
-                        }
-                    ));
+                    let done = if index.is_some() {
+                        lang.pick("Changes saved", "Cambios guardados")
+                    } else {
+                        lang.pick("Disk created", "Disco creado")
+                    };
+                    self.info(format!("{name} · {done}"));
                 }
             }
             Err(e) => {
@@ -770,6 +817,7 @@ impl App {
             return;
         };
         let choice = self.alternatives(*index).first().copied();
+        let lang = self.lang;
         if let Some(Prompt::Conflict {
             manual,
             choice: chosen,
@@ -779,7 +827,7 @@ impl App {
         {
             *manual = choice.is_some();
             *chosen = choice;
-            *error = choice.is_none().then(|| NO_LETTERS.to_owned());
+            *error = choice.is_none().then(|| no_letters(lang).to_owned());
         }
     }
 
@@ -788,12 +836,13 @@ impl App {
             return;
         };
         let free = self.alternatives(*index).contains(&letter);
+        let lang = self.lang;
         if let Some(Prompt::Conflict { choice, error, .. }) = &mut self.prompt {
             if free {
                 *choice = Some(letter);
                 *error = None;
             } else {
-                *error = Some(unavailable(letter));
+                *error = Some(unavailable(lang, letter));
             }
         }
     }
@@ -814,7 +863,9 @@ impl App {
             Some(l) if free.contains(&l) => l,
             _ if pick.is_none() && !free.is_empty() => free[0],
             _ => {
-                let why = pick.map_or_else(|| NO_LETTERS.to_owned(), unavailable);
+                let lang = self.lang;
+                let why =
+                    pick.map_or_else(|| no_letters(lang).to_owned(), |l| unavailable(lang, l));
                 self.prompt = Some(Prompt::Conflict {
                     index: i,
                     manual: pick.is_some(),
@@ -874,11 +925,20 @@ impl App {
     fn cancel_prompt(&mut self) {
         match self.prompt.take() {
             Some(Prompt::Trust { .. }) => {
-                self.fail("No se montó el disco: la huella del servidor no fue aceptada.");
+                self.fail(
+                    self.lang
+                        .pick(
+                            "The disk was not mounted: the server fingerprint was not accepted.",
+                            "No se montó el disco: la huella del servidor no fue aceptada.",
+                        )
+                        .to_owned(),
+                );
             }
             Some(Prompt::Conflict { index, .. }) => {
                 let name = self.store.profiles()[index].name.clone();
-                self.info(format!(
+                self.info(say!(
+                    self.lang,
+                    "{name} · Not mounted. The saved letter has not changed.",
                     "{name} · No se montó. La letra guardada no ha cambiado."
                 ));
             }
@@ -938,7 +998,7 @@ impl App {
         };
         let reconnect = matches!(op, Op::Reconnect);
         self.pending = Some(Pending { index: i, op });
-        Task::perform(release(guard), move |t| {
+        Task::perform(release(guard, self.lang), move |t| {
             if reconnect {
                 Message::Reconnected(i, t)
             } else {
@@ -984,7 +1044,14 @@ impl App {
             return Task::none();
         }
         if self.pending.is_some() {
-            self.fail("Espera a que termine la operación en curso antes de salir de NetDisk.");
+            self.fail(
+                self.lang
+                    .pick(
+                        "Wait for the operation in progress to finish before exiting NetDisk.",
+                        "Espera a que termine la operación en curso antes de salir de NetDisk.",
+                    )
+                    .to_owned(),
+            );
             return Task::none();
         }
         let disks: Vec<usize> = (0..self.slots.len())
@@ -1015,7 +1082,9 @@ impl App {
             Action::Failed(why) => {
                 self.tray = None;
                 self.tray_ready = false;
-                self.problem(format!(
+                self.problem(say!(
+                    self.lang,
+                    "The notification area icon stopped working ({why}). Closing the window will exit NetDisk.",
                     "La bandeja del sistema dejó de funcionar ({why}). Cerrar la ventana saldrá de NetDisk."
                 ));
                 self.show()
@@ -1042,7 +1111,7 @@ impl App {
         if self.taken((self.drives)(), Some(index), profile.letter) {
             let why = (self.store.profiles().get(index))
                 .is_some_and(|p| p.letter != profile.letter)
-                .then(|| unavailable(profile.letter));
+                .then(|| unavailable(self.lang, profile.letter));
             self.conflict(index, why);
             return Task::none();
         }
@@ -1053,6 +1122,7 @@ impl App {
                 profile.clone(),
                 password.clone(),
                 fingerprint.clone(),
+                self.lang,
             ),
             move |outcome| Message::Finished(index, outcome),
         );
@@ -1085,13 +1155,14 @@ impl App {
         else {
             // Nobody is waiting for this result: still release a mount.
             return match outcome {
-                Outcome::Mounted(g) => g
-                    .take()
-                    .map_or_else(Task::none, |g| Task::perform(release(g), Message::Orphan)),
+                Outcome::Mounted(g) => g.take().map_or_else(Task::none, |g| {
+                    Task::perform(release(g, self.lang), Message::Orphan)
+                }),
                 _ => Task::none(),
             };
         };
         let label = format!("{} ({}:)", profile.name, profile.letter);
+        let lang = self.lang;
         match outcome {
             Outcome::Mounted(g) => match g.take() {
                 Some(guard) => {
@@ -1104,15 +1175,25 @@ impl App {
                     // A shutdown warning must stay on screen.
                     if !self.closing {
                         self.info(if temporary {
-                            format!("{label} · Montado con letra temporal; {preferred}: sigue siendo la preferida.")
+                            say!(
+                                lang,
+                                "{label} · Mounted with a temporary letter; {preferred}: is still the preferred one.",
+                                "{label} · Montado con letra temporal; {preferred}: sigue siendo la preferida."
+                            )
                         } else {
-                            format!("{label} · Montado")
+                            say!(lang, "{label} · Mounted", "{label} · Montado")
                         });
                     }
                 }
-                None => self.problem(format!("{label} · El montaje no devolvió ningún volumen.")),
+                None => self.problem(say!(
+                    lang,
+                    "{label} · The mount returned no volume.",
+                    "{label} · El montaje no devolvió ningún volumen."
+                )),
             },
-            Outcome::Trust(_) if self.closing => self.problem(format!(
+            Outcome::Trust(_) if self.closing => self.problem(say!(
+                lang,
+                "{label} · The disk was not mounted: the server fingerprint was not accepted.",
                 "{label} · No se montó el disco: la huella del servidor no fue aceptada."
             )),
             Outcome::Trust(fingerprint) => {
@@ -1129,7 +1210,9 @@ impl App {
             {
                 self.conflict(
                     i,
-                    Some(format!(
+                    Some(say!(
+                        lang,
+                        "Drive letter {}: was taken just before mounting.",
                         "La letra {}: se ocupó justo antes de montar.",
                         profile.letter
                     )),
@@ -1150,7 +1233,7 @@ impl App {
             self.pending = None;
         }
         let label = format!("{} ({}:)", profile.name, profile.letter);
-        let (text, error) = describe(&label, &teardown);
+        let (text, error) = describe(self.lang, &label, &teardown);
         if matches!(teardown, Teardown::Unconfirmed(_)) {
             self.slots[i] = Slot::Unconfirmed { profile };
         }
@@ -1216,7 +1299,9 @@ impl App {
                 guard,
                 warning: None,
             };
-            let mut text = format!(
+            let mut text = say!(
+                self.lang,
+                "{label} · Connection to the server lost. Press Reconnect or Unmount; pending writes are not resent.",
                 "{label} · Conexión perdida con el servidor. Pulsa Reconectar o Desmontar; las escrituras pendientes no se reenvían."
             );
             // An earlier error (such as an unmount write warning) must stay on screen.
@@ -1268,14 +1353,18 @@ impl App {
             return Task::none();
         };
         let label = format!("{} ({}:)", profile.name, profile.letter);
-        let (text, error) = describe(&label, &teardown);
+        let (text, error) = describe(self.lang, &label, &teardown);
         match teardown {
             // Closing wins: the drive is gone and nothing is mounted again.
             Teardown::Released if self.closing => return self.settle(),
             Teardown::Released => return self.toggle(i),
             Teardown::Warning(_) if self.closing => {}
             Teardown::Warning(_) => {
-                let warning = format!("{text} Pulsa Reconocer y reconectar para continuar.");
+                let warning = say!(
+                    self.lang,
+                    "{text} Press Acknowledge and reconnect to continue.",
+                    "{text} Pulsa Reconocer y reconectar para continuar."
+                );
                 self.problem(warning.clone());
                 self.slots[i] = Slot::Lost {
                     profile,
@@ -1295,7 +1384,12 @@ impl App {
 
     /// A mount nobody waited for was released: only a problem is worth showing.
     fn orphan(&mut self, teardown: Teardown) {
-        let (text, error) = describe("Un montaje no solicitado", &teardown);
+        let (text, error) = describe(
+            self.lang,
+            self.lang
+                .pick("An unrequested mount", "Un montaje no solicitado"),
+            &teardown,
+        );
         if error {
             self.problem(text);
         }
@@ -1318,10 +1412,11 @@ impl App {
         self.closing = true;
         self.prompt = None;
         let mut releases = Vec::new();
+        let lang = self.lang;
         for (i, slot) in self.slots.iter_mut().enumerate() {
             if let Slot::Mounted { guard, .. } | Slot::Lost { guard, .. } = slot {
                 if let Some(guard) = guard.take() {
-                    releases.push(Task::perform(release(guard), move |t| {
+                    releases.push(Task::perform(release(guard, lang), move |t| {
                         Message::Unmounted(i, t)
                     }));
                 }
@@ -1346,10 +1441,19 @@ impl App {
     }
 }
 
-pub const NO_LETTERS: &str = "No quedan letras libres: Windows u otros discos de NetDisk las usan todas. Libera una unidad o desmonta otro disco y vuelve a intentarlo.";
+pub fn no_letters(lang: Language) -> &'static str {
+    lang.pick(
+        "No free letters are left: Windows or other NetDisk disks are using them all. Free a drive or unmount another disk and try again.",
+        "No quedan letras libres: Windows u otros discos de NetDisk las usan todas. Libera una unidad o desmonta otro disco y vuelve a intentarlo.",
+    )
+}
 
-fn unavailable(letter: char) -> String {
-    format!("La letra {letter}: ya no está disponible. Elige otra letra.")
+fn unavailable(lang: Language, letter: char) -> String {
+    say!(
+        lang,
+        "Drive letter {letter}: is no longer available. Choose another letter.",
+        "La letra {letter}: ya no está disponible. Elige otra letra."
+    )
 }
 
 fn logical_drives() -> u32 {
@@ -1357,17 +1461,24 @@ fn logical_drives() -> u32 {
     unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() }
 }
 
-fn describe(label: &str, teardown: &Teardown) -> (String, bool) {
+fn describe(lang: Language, label: &str, teardown: &Teardown) -> (String, bool) {
     match teardown {
-        Teardown::Released => (format!("{label} · Desmontado"), false),
+        Teardown::Released => (
+            say!(lang, "{label} · Unmounted", "{label} · Desmontado"),
+            false,
+        ),
         Teardown::Warning(why) => (
-            format!(
+            say!(
+                lang,
+                "{label} · Unmounted, but it cannot be guaranteed that all writes reached the server ({why}). Check the files before deleting the originals.",
                 "{label} · Desmontado, pero no se puede garantizar que todas las escrituras llegaran al servidor ({why}). Comprueba los archivos antes de borrar los originales."
             ),
             true,
         ),
         Teardown::Unconfirmed(why) => (
-            format!(
+            say!(
+                lang,
+                "{label} · Could not confirm the unmount ({why}). The drive may still be present: check the drive and the files before continuing.",
                 "{label} · No se pudo confirmar el desmontaje ({why}). La unidad puede seguir presente: comprueba la unidad y los archivos antes de continuar."
             ),
             true,
@@ -1375,9 +1486,9 @@ fn describe(label: &str, teardown: &Teardown) -> (String, bool) {
     }
 }
 
-async fn pick_key() -> Option<PathBuf> {
+async fn pick_key(lang: Language) -> Option<PathBuf> {
     let file = rfd::AsyncFileDialog::new()
-        .set_title("Selecciona una clave privada")
+        .set_title(lang.pick("Select a private key", "Selecciona una clave privada"))
         .pick_file()
         .await;
     file.map(|f| f.path().to_path_buf())
@@ -1389,6 +1500,7 @@ pub async fn mount_off_ui(
     profile: Profile,
     password: Option<Zeroizing<String>>,
     fingerprint: Option<String>,
+    lang: Language,
 ) -> Outcome {
     let (tx, rx) = oneshot::channel();
     thread::spawn(move || {
@@ -1398,17 +1510,29 @@ pub async fn mount_off_ui(
         Ok(Ok(guard)) => Outcome::Mounted(Guard::new(guard)),
         Ok(Err(MountError::Trust(fingerprint))) => Outcome::Trust(fingerprint),
         Ok(Err(MountError::Failed(reason))) => Outcome::Failed(reason),
-        Err(_) => Outcome::Failed("El montaje terminó de forma inesperada.".into()),
+        Err(_) => Outcome::Failed(
+            lang.pick(
+                "The mount ended unexpectedly.",
+                "El montaje terminó de forma inesperada.",
+            )
+            .into(),
+        ),
     }
 }
 
 /// Releases the guard on its own thread; `Unconfirmed` if that thread panicked.
-pub async fn release(guard: Box<dyn Mount>) -> Teardown {
+pub async fn release(guard: Box<dyn Mount>, lang: Language) -> Teardown {
     let (tx, rx) = oneshot::channel();
     thread::spawn(move || {
         let _ = tx.send(guard.release());
     });
     rx.await.unwrap_or_else(|_| {
-        Teardown::Unconfirmed("la liberación terminó de forma inesperada".into())
+        Teardown::Unconfirmed(
+            lang.pick(
+                "the release ended unexpectedly",
+                "la liberación terminó de forma inesperada",
+            )
+            .into(),
+        )
     })
 }
