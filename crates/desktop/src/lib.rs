@@ -4,6 +4,7 @@
 
 mod app;
 mod form;
+mod glyphs;
 mod language;
 mod style;
 #[cfg(test)]
