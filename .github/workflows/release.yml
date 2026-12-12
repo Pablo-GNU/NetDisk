@@ -15,6 +15,7 @@ jobs:
 
   release:
     needs: ci
+    concurrency: release-${{ github.ref }}
     runs-on: windows-latest
     permissions:
       contents: write
@@ -38,5 +39,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $tag = $env:GITHUB_REF_NAME
           $installer = Join-Path $env:RUNNER_TEMP "NetDisk-Setup-$env:NETDISK_VERSION.exe"
-          gh release create $env:GITHUB_REF_NAME $installer "$installer.sha256" --verify-tag --generate-notes
+          $draft = gh release view $tag --json isDraft --jq .isDraft 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            if ("$draft" -ne 'release not found') { throw "Release lookup failed: $draft" }
+            gh release create $tag --draft --verify-tag --generate-notes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } elseif ($draft -eq 'false') {
+            # --clobber removes old assets first. Never run it on a public release.
+            gh release edit $tag --draft=true --tag $tag --verify-tag
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          $draft = gh release view $tag --json isDraft --jq .isDraft
+          if ($LASTEXITCODE -ne 0 -or $draft -ne 'true') { throw "Expected a draft release for $tag" }
+          gh release upload $tag $installer "$installer.sha256" --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh release edit $tag --draft=false --tag $tag --verify-tag

@@ -27,6 +27,10 @@ Source: "{#WinFspMsi}"; DestName: "winfsp.msi"; Flags: dontcopy
 Source: "{#NetDiskExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
+; [Icons] handles uninstall. Also remove a previous shortcut when upgrading without startup.
+[InstallDelete]
+Type: files; Name: "{commonstartup}\NetDisk.lnk"; Tasks: not startup
+
 [Icons]
 Name: "{commonprograms}\NetDisk"; Filename: "{app}\netdisk.exe"
 Name: "{commonstartup}\NetDisk"; Filename: "{app}\netdisk.exe"; Tasks: startup
