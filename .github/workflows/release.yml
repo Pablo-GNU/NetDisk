@@ -47,9 +47,7 @@ jobs:
             gh release create $tag --draft --verify-tag --generate-notes
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } elseif ($draft -eq 'false') {
-            # --clobber removes old assets first. Never run it on a public release.
-            gh release edit $tag --draft=true --tag $tag --verify-tag
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            throw "Release $tag is already published; refusing to modify it."
           }
 
           $draft = gh release view $tag --json isDraft --jq .isDraft
