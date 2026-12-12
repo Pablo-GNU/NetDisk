@@ -20,6 +20,7 @@ pub fn run(store: Store, mount: MountFn) -> iced::Result {
     iced::application("NetDisk", App::update, App::view)
         .subscription(App::subscription)
         .theme(App::theme)
+        .style(App::appearance)
         .window(window::Settings {
             size: Size::new(1120.0, 720.0),
             min_size: Some(Size::new(860.0, 520.0)),

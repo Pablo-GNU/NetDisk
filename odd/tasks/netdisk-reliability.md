@@ -17,7 +17,7 @@ T2 S2 | worker (context, dependent) | done | detect loss and reconnect | 98f73cf
 T3 S3,S4 | workers (context, native tray + panel) | done | Windows notification area and unmount consent | 76350bc, d30ce14
 T4 S7 | worker (context) | done | GPLv3 and credits | b1d83f0; GPL-3 verified bytewise, 4 packages via Cargo, medium under_budget (26 authored + 674 license lines)
 T5 S5 | workers (context, parallel) | done | visual identity and themes | f009bf9; 1360 lines. 109 green, Windows icon extraction and both palettes visually checked; high_risk review approved. WinFsp UI credit per S7. Updated design/netdisk-ssh/03-panel.html, chosen; 01-lista and 02-tarjetas unchanged.
-T6 S6 | worker (context, dependent) | in progress | temporary letter selection and editor filtering | pending
+T6 S6 | worker (context, dependent) | done | temporary letter selection and editor filtering | 0927d2d, 9056d03; 766 lines. RED scenario D/USB and save race, 116 library tests green, verifier passed, high_risk review approved. Tray repaint follow-up in odd/tasks/netdisk-panel.md.
 
 ## Log
 L1 vamos a retomar el trabajo. ayer me hiciste esa pregunta yu te digo que hagas slice de "seguridad de las estructuras y el desmontaje" y "recuperacion ante cortes de red".

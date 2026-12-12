@@ -1287,6 +1287,30 @@ fn tray_open_shows_the_window_again() {
 }
 
 #[test]
+fn every_restore_changes_the_background_invisibly_and_keeps_the_theme() {
+    let (mut a, _d) = app(&[saved("A", 'P')]);
+    a.tray_ready = true;
+    let rgb8 = |c: iced::Color| c.into_rgba8();
+    let theme = a.theme();
+    let base = a.appearance(&theme);
+    assert_eq!(base.background_color, theme.palette().background);
+    let mut last = base;
+    for _ in 0..3 {
+        let _ = a.update(Message::CloseRequest);
+        assert_eq!(a.appearance(&theme), last, "hiding changes nothing");
+        tray(&mut a, Action::Open);
+        let _ = a.update(Message::Repaint);
+        let now = a.appearance(&theme);
+        assert_ne!(now.background_color, last.background_color);
+        assert_eq!(rgb8(now.background_color), rgb8(base.background_color));
+        assert_eq!(now.text_color, base.text_color);
+        last = now;
+    }
+    assert_eq!(a.theme().palette(), theme.palette());
+    assert_eq!(a.mode, Mode::default());
+}
+
+#[test]
 fn the_tray_only_offers_actions_that_can_run_with_the_mounted_letter() {
     let (mut a, _d, lost) = linked(
         &[saved("A", 'P'), saved("B", 'Q'), saved("C", 'R')],

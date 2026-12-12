@@ -1,0 +1,19 @@
+# NetDisk — bilingual Windows panel | feature/netdisk-windows
+Location: odd/tasks/netdisk-panel.md | ask-on-risk | Windows MSVC cargo test --locked, cargo build --release --locked
+Forecast 1400 authored lines across restore, language and panel slices; no publishing.
+
+## Specs
+S1. “con un clic con el boton izquierdo se abre la app” — restore visible content, not a blank window.
+S2. “y la aplicacion que este en ingles por defecto y como segundo idioma el español.” Check both locales and restart, including tray and prompts.
+S3. “no se ven bien los iconos de los discos, etc. con respecto a la licencia del software del que dependemos, deberia estar en un modal que aparezca si se hace click en un icono pequeño que sea como un "Licencias" justo donde pone "Este Equipo" y quitamos eso de "Este Equipo".”
+S4. “Cuando la app es virgen que no tiene nada configurado, sale el boton de "Crear disco" de siempre y uno donde la lista de discos. no tiene mucho sentido, yo en ese caso quitaria los dos botones y pondria uno centrado con el "crear disco", asi evitamos una UI fea y redundada. Por cierto, la lista de discos debe tener scroll para que sea mas bonita si crece la lista por haber muchos discos.”
+S5. “y en cuanto a las cards de los discos, quita la fila de "Sin montar" y "Pedir contraseña" dejando solo la del nombre y la ruta. los botones de "montar y editar" que esten uno al lado del otro en la misma fila y centrados en la card, ademas, en lugar del texto que sean iconos. lo mismo con el de crear disco, que tambien sea icono, es mejor iconos que textos.”
+
+## Tasks
+T1 S1 | worker (context) | in progress | restore and redraw | pending
+T2 S2 | workers (context, parallel) | pending | localize application and backend notices | pending
+T3 S3–S5 | worker (context, depends on T2) | pending | icon actions, licenses, empty and scrolling views | pending
+
+## Log
+L1 en la aplicacion real, si te fijas, se parece al diseño que has planteado en design pero faltan cosas, no se ven bien los iconos de los discos, etc. con respecto a la licencia del software del que dependemos, deberia estar en un modal que aparezca si se hace click en un icono pequeño que sea como un "Licencias" justo donde pone "Este Equipo" y quitamos eso de "Este Equipo". Cuando la app es virgen que no tiene nada configurado, sale el boton de "Crear disco" de siempre y uno donde la lista de discos. no tiene mucho sentido, yo en ese caso quitaria los dos botones y pondria uno centrado con el "crear disco", asi evitamos una UI fea y redundada. Por cierto, la lista de discos debe tener scroll para que sea mas bonita si crece la lista por haber muchos discos. y en cuanto a las cards de los discos, quita la fila de "Sin montar" y "Pedir contraseña" dejando solo la del nombre y la ruta. los botones de "montar y editar" que esten uno al lado del otro en la misma fila y centrados en la card, ademas, en lugar del texto que sean iconos. lo mismo con el de crear disco, que tambien sea icono, es mejor iconos que textos. y la aplicacion que este en ingles por defecto y como segundo idioma el español.
+L2 2026-12-12 Follow-up to odd/tasks/netdisk-reliability.md. Windows synthetic dark panel RED: 196 sampled dark pixels before X, 0 on restore. Resizing restored content; WM_PAINT alone did not. Use isolated synthetic data only.

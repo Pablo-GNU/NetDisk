@@ -104,6 +104,8 @@ pub enum Message {
     /// "Sí" in the unmount confirmation for the disk being asked about.
     ConsentYes,
     Tray(Action),
+    /// The window was just shown again: change the background by an invisible step.
+    Repaint,
     Dismiss,
     /// Header switch: show this theme and remember it.
     SetTheme(Mode),
@@ -237,6 +239,8 @@ pub struct App {
     pub(crate) tray_ready: bool,
     /// The window is hidden in the notification area.
     pub(crate) hidden: bool,
+    /// Flips after each restore so the presenter sees a new background and repaints.
+    pub(crate) repaint: bool,
     /// Counts error notices so a new one can bring a hidden window back.
     notice_seq: u64,
     /// Last snapshot given to the tray, to publish only changes.
@@ -264,6 +268,7 @@ impl App {
             tray: None,
             tray_ready: false,
             hidden: false,
+            repaint: false,
             notice_seq: 0,
             published: None,
             drives: logical_drives,
@@ -285,6 +290,21 @@ impl App {
 
     pub fn theme(&self) -> iced::Theme {
         crate::style::theme(self.mode)
+    }
+
+    /// The theme's own colours, except that after every other restore the background is one
+    /// float step higher: the same 8-bit colour, but unequal, so iced does not skip the frame
+    /// that Windows lost while the window was hidden.
+    pub fn appearance(&self, theme: &iced::Theme) -> iced::application::Appearance {
+        let palette = theme.palette();
+        let mut background_color = palette.background;
+        if self.repaint {
+            background_color.r = f32::from_bits(background_color.r.to_bits() + 1);
+        }
+        iced::application::Appearance {
+            background_color,
+            text_color: palette.text,
+        }
     }
 
     /// Attaches the notification-area icon, or explains why the X will quit instead.
@@ -596,6 +616,7 @@ impl App {
             Message::CloseRequest => return self.close_window(),
             Message::ConsentYes => return self.consent_yes(),
             Message::Tray(action) => return self.tray_action(action),
+            Message::Repaint => self.repaint = !self.repaint,
             Message::Dismiss => self.notice = None,
             Message::SetTheme(mode) => self.set_theme(mode),
             Message::Focus(next) => {
@@ -941,14 +962,19 @@ impl App {
     }
 
     fn show(&mut self) -> Task<Message> {
+        let restored = self.hidden;
         self.hidden = false;
-        window::get_oldest().and_then(|id| {
-            Task::batch([
-                window::change_mode(id, window::Mode::Windowed),
-                window::minimize(id, false),
-                window::gain_focus(id),
-            ])
-        })
+        let shown = window::get_oldest().and_then(|id| {
+            window::change_mode::<Message>(id, window::Mode::Windowed)
+                .chain(window::minimize(id, false))
+                .chain(window::gain_focus(id))
+        });
+        // Only after the window is visible again may the background step reach the presenter.
+        if restored {
+            shown.chain(Task::done(Message::Repaint))
+        } else {
+            shown
+        }
     }
 
     /// Explicit exit: nothing mounted exits at once; otherwise every disk is asked about
