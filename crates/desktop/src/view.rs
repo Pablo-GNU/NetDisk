@@ -2,18 +2,23 @@
 
 use crate::app::*;
 use crate::form::{Field, Form, Method};
+use crate::glyphs::{self, Symbol};
 use crate::language::say;
 use crate::style::{self, Kind, Tone};
 use crate::theme::{Mode, Pal};
 use iced::font::Weight;
+use iced::widget::tooltip::Position;
 use iced::widget::{
-    Column, Space, button, checkbox, column, container, opaque, pick_list, row, scrollable, stack,
-    text, text_input,
+    Column, Row, Space, button, checkbox, column, container, opaque, pick_list, row, scrollable,
+    stack, text, text_input, tooltip,
 };
-use iced::{Element, Fill, Font, Length, alignment::Vertical};
+use iced::{Color, Element, Fill, Font, Length, alignment::Vertical};
 use netdisk::locale::Language;
 use netdisk::profile::{Auth, Profile};
 use std::fmt;
+
+#[path = "licenses.rs"]
+pub(crate) mod licenses;
 
 type Ui<'a> = Element<'a, Message>;
 
@@ -30,9 +35,6 @@ const SLANT: Font = Font {
     style: iced::font::Style::Italic,
     ..Font::DEFAULT
 };
-
-const WINFSP: &str = "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos";
-const WINFSP_URL: &str = "https://github.com/winfsp/winfsp";
 
 /// Small caps label with thin spaces between letters: the instrument-panel caption.
 fn spaced<'a>(p: Pal, label: &str) -> text::Text<'a> {
@@ -75,13 +77,79 @@ fn address(p: &Profile) -> String {
     format!("{}@{}:{}", p.user, p.host, p.port)
 }
 
+/// Second line of a card: who connects where, and to which remote folder.
+pub(crate) fn identity(p: &Profile) -> String {
+    let slash = if p.root.starts_with('/') { "" } else { "/" };
+    format!("{}{slash}{}", address(p), p.root)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Toggle {
+    Mount,
+    Unmount,
+}
+
+/// What a card's buttons are for and whether they can be pressed (see `App::controls`).
+pub(crate) struct Controls {
+    pub toggle: Toggle,
+    pub toggle_on: bool,
+    /// `Some(true)` when the release ended with a write warning that must be acknowledged.
+    pub reconnect: Option<bool>,
+    pub reconnect_on: bool,
+}
+
+/// Glyph colour that reads on this button's background in either palette.
+fn glyph_color(p: Pal, kind: Kind, enabled: bool) -> Color {
+    match (enabled, kind) {
+        (false, _) => Color { a: 0.6, ..p.sub },
+        (_, Kind::Primary) => p.on_primary,
+        (_, Kind::Secondary) => p.ink,
+        _ => p.accent_text,
+    }
+}
+
+/// An icon-only button with a generous target and a tooltip in the current language.
+fn icon_button<'a>(
+    p: Pal,
+    symbol: Symbol,
+    size: f32,
+    kind: Kind,
+    tip: &'a str,
+    msg: Option<Message>,
+) -> Ui<'a> {
+    let side = (size * 2.0).max(48.0);
+    let face = container(glyphs::glyph(
+        symbol,
+        size,
+        glyph_color(p, kind, msg.is_some()),
+    ))
+    .center(Length::Fixed(side));
+    tooltip(
+        button(face)
+            .padding(0)
+            .style(style::action(p, kind))
+            .on_press_maybe(msg),
+        container(text(tip).size(13))
+            .padding([5, 10])
+            .style(style::tip(p)),
+        Position::Bottom,
+    )
+    .gap(6)
+    .snap_within_viewport(true)
+    .into()
+}
+
 impl App {
     pub fn view(&self) -> Ui<'_> {
-        let page = column![self.header(), self.main()];
-        match &self.prompt {
-            Some(prompt) => stack![page, opaque(self.modal(prompt))].into(),
-            None => page.into(),
+        let mut page = stack![column![self.header(), self.main()]];
+        // The licenses window is only a reading layer: a prompt always sits above it.
+        if self.licenses {
+            page = page.push(opaque(self.licenses_modal()));
         }
+        if let Some(prompt) = &self.prompt {
+            page = page.push(opaque(self.modal(prompt)));
+        }
+        page.into()
     }
 
     fn header(&self) -> Ui<'_> {
@@ -157,7 +225,14 @@ impl App {
                 )
                 .padding(3)
                 .style(style::inset(p)),
-                faint(p, l.pick("This PC", "Este equipo"), 14),
+                icon_button(
+                    p,
+                    Symbol::Licenses,
+                    20.0,
+                    Kind::Plain,
+                    l.pick("Licenses", "Licencias"),
+                    self.prompt.is_none().then_some(Message::Licenses),
+                ),
             ]
             .spacing(12)
             .align_y(Vertical::Center),
@@ -171,19 +246,24 @@ impl App {
     fn main(&self) -> Ui<'_> {
         let p = self.mode.palette();
         let l = self.lang;
-        let busy = self.pending.is_some();
-        let intro = row![
-            text(l.pick("My disks", "Mis discos")).size(28).font(BOLD),
-            Space::with_width(Fill),
-            button_for(
-                p,
-                l.pick("Create disk", "Crear disco"),
-                Kind::Primary,
-                Some(Message::Create),
-            ),
-        ]
-        .align_y(Vertical::Center);
-        let mut page = Column::new().spacing(16).push(intro);
+        let mut page = Column::new().spacing(16);
+        if !self.store.profiles().is_empty() {
+            page = page.push(
+                row![
+                    text(l.pick("My disks", "Mis discos")).size(28).font(BOLD),
+                    Space::with_width(Fill),
+                    icon_button(
+                        p,
+                        Symbol::Create,
+                        24.0,
+                        Kind::Primary,
+                        l.pick("Create disk", "Crear disco"),
+                        Some(Message::Create),
+                    ),
+                ]
+                .align_y(Vertical::Center),
+            );
+        }
         if let Some(n) = &self.notice {
             page = page.push(
                 container(
@@ -203,11 +283,51 @@ impl App {
                 .style(style::notice(p, n.error)),
             );
         }
+        if self.store.profiles().is_empty() {
+            // Nothing configured: one large call to action, or the first editor.
+            let first: Ui<'_> = if self.first_run() {
+                let tip = l.pick(
+                    "Create your first disk: mount a folder from an SSH server as a Windows drive",
+                    "Crea tu primer disco: monta una carpeta de un servidor SSH como unidad de Windows",
+                );
+                icon_button(
+                    p,
+                    Symbol::Create,
+                    64.0,
+                    Kind::Primary,
+                    tip,
+                    Some(Message::Create),
+                )
+            } else {
+                container(scrollable(self.editor()).height(Fill))
+                    .max_width(560)
+                    .into()
+            };
+            let page = page.push(container(first).center(Fill));
+            return container(container(page).max_width(1120))
+                .center_x(Fill)
+                .padding([20, 24])
+                .height(Fill)
+                .into();
+        }
+        // The header stays; the disks and the editor each scroll on their own.
+        let entries = (0..self.slots.len()).map(|i| self.entry(i, &self.store.profiles()[i]));
         let body = row![
-            self.list().width(Length::FillPortion(10)),
-            self.editor().width(Length::FillPortion(11)),
+            scrollable(Column::with_children(entries).spacing(10).padding([4, 2]))
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new().spacing(8)
+                ))
+                .width(Length::FillPortion(10))
+                .height(Fill),
+            scrollable(self.editor())
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new().spacing(8)
+                ))
+                .width(Length::FillPortion(11))
+                .height(Fill),
         ]
-        .spacing(22);
+        .spacing(22)
+        .height(Fill);
         let mounted = self
             .slots
             .iter()
@@ -228,7 +348,7 @@ impl App {
             Space::with_width(Fill),
             faint(
                 p,
-                if busy {
+                if self.pending.is_some() {
                     l.pick("Operation in progress…", "Operación en curso…")
                 } else {
                     l.pick(
@@ -241,81 +361,59 @@ impl App {
         ]
         .spacing(8)
         .align_y(Vertical::Center);
-        let credits = row![
-            text(WINFSP).size(11).color(p.sub),
-            text(WINFSP_URL)
-                .size(11)
-                .font(Font::MONOSPACE)
-                .color(p.accent_text),
-        ]
-        .spacing(10);
-        let footer = column![status, credits].spacing(3);
-        let page = page.push(scrollable(body).height(Fill)).push(footer);
-        container(container(page).max_width(1120))
+        container(container(page.push(body).push(status)).max_width(1120))
             .center_x(Fill)
             .padding([20, 24])
             .height(Fill)
             .into()
     }
 
-    fn list(&self) -> container::Container<'_, Message> {
-        let p = self.mode.palette();
-        let l = self.lang;
-        let profiles = self.store.profiles();
-        if profiles.is_empty() {
-            return container(
-                column![
-                    text(l.pick("No disks yet", "Todavía no hay discos")).size(18).font(SEMI),
-                    faint(p, l.pick("Create a disk to mount a folder from an SSH server as a Windows drive.", "Crea un disco para montar una carpeta de un servidor SSH como unidad de Windows."), 14),
-                    button_for(p, l.pick("Create disk", "Crear disco"), Kind::Primary, Some(Message::Create)),
-                ]
-                .spacing(10)
-                .align_x(iced::Center),
-            )
-            .padding(40)
-            .center_x(Fill)
-            .style(style::surface(p));
-        }
-        let entries = profiles.iter().enumerate().map(|(i, p)| self.entry(i, p));
-        container(Column::with_children(entries).spacing(10))
+    /// Nothing configured and no editor open: the screen is one create button.
+    pub(crate) fn first_run(&self) -> bool {
+        self.store.profiles().is_empty() && matches!(self.panel, Panel::Empty)
     }
 
-    fn entry<'a>(&'a self, i: usize, p: &'a Profile) -> Ui<'a> {
-        let pal = self.mode.palette();
+    /// What the buttons of card `i` do and whether they may be pressed right now.
+    pub(crate) fn controls(&self, i: usize) -> Controls {
+        let lost = match &self.slots[i] {
+            Slot::Lost { warning, .. } => Some(warning.is_some()),
+            _ => None,
+        };
+        let ready = self.pending.is_none() && self.prompt.is_none();
+        let unconfirmed = matches!(self.slots[i], Slot::Unconfirmed { .. });
+        Controls {
+            toggle: if matches!(self.slots[i], Slot::Mounted { .. }) || lost.is_some() {
+                Toggle::Unmount
+            } else {
+                Toggle::Mount
+            },
+            toggle_on: ready && !unconfirmed,
+            reconnect: lost,
+            reconnect_on: ready,
+        }
+    }
+
+    /// The only line a card shows besides name and address: everything that is not the
+    /// ordinary "not mounted" / "mounted" (those are the drive glyph and the button).
+    pub(crate) fn status_note(&self, i: usize) -> Option<(String, Tone)> {
         let l = self.lang;
-        let (state, tone) = match (&self.slots[i], &self.pending) {
-            (
-                _,
-                Some(Pending {
-                    index,
-                    op: Op::Mount { .. },
-                }),
-            ) if *index == i => (l.pick("Mounting…", "Montando…").to_owned(), Tone::Off),
-            (
-                _,
-                Some(Pending {
-                    index,
-                    op: Op::Unmount,
-                }),
-            ) if *index == i => (l.pick("Unmounting…", "Desmontando…").to_owned(), Tone::On),
-            (
-                _,
-                Some(Pending {
-                    index,
-                    op: Op::Reconnect,
-                }),
-            ) if *index == i => (
-                l.pick("Reconnecting…", "Reconectando…").to_owned(),
-                Tone::Off,
-            ),
-            (
-                Slot::Lost {
-                    profile,
-                    warning: None,
-                    ..
-                },
-                _,
-            ) => (
+        let doing = match &self.pending {
+            Some(Pending { index, op }) if *index == i => Some(match op {
+                Op::Mount { .. } => (l.pick("Mounting…", "Montando…"), Tone::Off),
+                Op::Unmount => (l.pick("Unmounting…", "Desmontando…"), Tone::On),
+                Op::Reconnect => (l.pick("Reconnecting…", "Reconectando…"), Tone::Off),
+            }),
+            _ => None,
+        };
+        if let Some((text, tone)) = doing {
+            return Some((text.to_owned(), tone));
+        }
+        match &self.slots[i] {
+            Slot::Lost {
+                profile,
+                warning: None,
+                ..
+            } => Some((
                 say!(
                     l,
                     "Disconnected · {}: no connection to the server",
@@ -323,8 +421,8 @@ impl App {
                     profile.letter
                 ),
                 Tone::Warn,
-            ),
-            (Slot::Lost { profile, .. }, _) => (
+            )),
+            Slot::Lost { profile, .. } => Some((
                 say!(
                     l,
                     "Disconnected · {}: unconfirmed writes",
@@ -332,27 +430,29 @@ impl App {
                     profile.letter
                 ),
                 Tone::Danger,
-            ),
-            (
-                Slot::Mounted {
-                    profile, preferred, ..
-                },
-                _,
-            ) => {
+            )),
+            Slot::Mounted {
+                profile, preferred, ..
+            } => {
+                let temporary = profile.letter != *preferred;
+                let changed = self.has_pending_changes(i);
+                if !temporary && !changed {
+                    return None;
+                }
                 let mut state = say!(l, "Mounted on {}:", "Montado en {}:", profile.letter);
-                if profile.letter != *preferred {
+                if temporary {
                     state += &say!(
                         l,
                         " · temporary (preferred {preferred}:)",
                         " · temporal (preferida {preferred}:)"
                     );
                 }
-                if self.has_pending_changes(i) {
+                if changed {
                     state += l.pick(" · changes not applied", " · cambios sin aplicar");
                 }
-                (state, Tone::On)
+                Some((state, Tone::On))
             }
-            (Slot::Unconfirmed { profile }, _) => (
+            Slot::Unconfirmed { profile } => Some((
                 say!(
                     l,
                     "Unmount not confirmed · {}: may still be mounted",
@@ -360,120 +460,126 @@ impl App {
                     profile.letter
                 ),
                 Tone::Warn,
-            ),
-            (Slot::Idle, _) => (l.pick("Not mounted", "Sin montar").to_owned(), Tone::Off),
-        };
+            )),
+            Slot::Idle => None,
+        }
+    }
+
+    fn entry<'a>(&'a self, i: usize, p: &'a Profile) -> Ui<'a> {
+        let pal = self.mode.palette();
+        let l = self.lang;
+        let c = self.controls(i);
         let mounted = matches!(self.slots[i], Slot::Mounted { .. });
-        let (tone_fg, _) = style::tone(pal, tone);
-        let unconfirmed = matches!(self.slots[i], Slot::Unconfirmed { .. });
-        let lost = match &self.slots[i] {
-            Slot::Lost { warning, .. } => Some(warning.is_some()),
-            _ => None,
-        };
-        let access = match p.auth {
-            Auth::Key(_) => l.pick("Private key", "Clave privada"),
-            Auth::Saved(_) => l.pick("Saved password", "Contraseña guardada"),
-            Auth::Ask => l.pick("Ask for password", "Pedir contraseña"),
-        };
-        let ready = self.pending.is_none() && self.prompt.is_none();
-        let icon = container(
-            column![
-                // The letter really mapped, not the saved one, while a drive holds one.
-                text(format!(
-                    "{}:",
-                    self.slots[i].claimed_letter().unwrap_or(p.letter)
-                ))
-                .size(16)
-                .font(BOLD)
-                .center(),
-                container(Space::new(5, 5)).style(style::dot(tone_fg)),
-            ]
-            .spacing(2)
-            .align_x(iced::Center),
-        )
-        .center(Length::Fixed(46.0))
-        .style(style::drive(pal, tone));
-        // The release warning belongs to the disk: it stays here when the banner changes.
-        let warning = match &self.slots[i] {
-            Slot::Lost {
-                warning: Some(w), ..
-            } => Some(text(w.as_str()).size(13).color(pal.danger)),
-            _ => None,
-        };
-        let info = column![
-            text(&p.name).size(16).font(SEMI),
-            text(address(p))
+        // The letter really mapped, not the saved one, while a drive holds one.
+        let letter = self.slots[i].claimed_letter().unwrap_or(p.letter);
+        let drive = glyphs::drive(letter, mounted, self.mode == Mode::Dark);
+        let mut info = column![
+            text(&p.name)
+                .size(17)
+                .font(SEMI)
+                .wrapping(text::Wrapping::WordOrGlyph),
+            text(identity(p))
                 .size(13)
                 .font(Font::MONOSPACE)
-                .color(pal.accent_text),
-            row![
+                .color(pal.accent_text)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        ]
+        .spacing(4)
+        .width(Fill);
+        if let Some((note, tone)) = self.status_note(i) {
+            let (fg, _) = style::tone(pal, tone);
+            info = info.push(
                 container(
                     row![
-                        container(Space::new(7, 7)).style(style::dot(tone_fg)),
-                        text(state).size(13).font(SEMI)
+                        container(Space::new(7, 7)).style(style::dot(fg)),
+                        text(note).size(13).font(SEMI)
                     ]
                     .spacing(7)
-                    .align_y(Vertical::Center)
+                    .align_y(Vertical::Center),
                 )
                 .padding([3, 10])
                 .style(style::pill(pal, tone)),
-                faint(pal, access, 13),
-            ]
-            .spacing(10)
-            .align_y(Vertical::Center),
-        ]
-        .push_maybe(warning)
-        .spacing(4)
-        .width(Fill);
-        let toggle = button_for(
-            pal,
-            if mounted || lost.is_some() {
-                l.pick("Unmount", "Desmontar")
+            );
+        }
+        // The release warning belongs to the disk: it stays here when the banner changes.
+        if let Slot::Lost {
+            warning: Some(w), ..
+        } = &self.slots[i]
+        {
+            info = info.push(text(w.as_str()).size(13).color(pal.danger));
+        }
+        let reconnect = c.reconnect.map(|warned| {
+            let msg = c.reconnect_on.then_some(Message::Reconnect(i));
+            if warned {
+                // Acknowledging unconfirmed writes is spelled out, not left to a tooltip.
+                let color = glyph_color(pal, Kind::Primary, msg.is_some());
+                button(
+                    row![
+                        glyphs::glyph(Symbol::Reconnect, 22.0, color),
+                        text(l.pick("Acknowledge and reconnect", "Reconocer y reconectar"))
+                            .size(13)
+                            .font(SEMI)
+                    ]
+                    .spacing(8)
+                    .align_y(Vertical::Center),
+                )
+                .padding([12, 14])
+                .style(style::action(pal, Kind::Primary))
+                .on_press_maybe(msg)
+                .into()
             } else {
-                l.pick("Mount", "Montar")
-            },
-            if mounted || lost.is_some() {
-                Kind::Secondary
-            } else {
-                Kind::Soft
-            },
-            (ready && !unconfirmed).then_some(Message::Toggle(i)),
-        )
-        .width(112);
-        let reconnect = lost.map(|warned| {
-            button_for(
-                pal,
-                if warned {
-                    l.pick("Acknowledge and reconnect", "Reconocer y reconectar")
-                } else {
-                    l.pick("Reconnect", "Reconectar")
-                },
-                Kind::Primary,
-                ready.then_some(Message::Reconnect(i)),
-            )
+                icon_button(
+                    pal,
+                    Symbol::Reconnect,
+                    24.0,
+                    Kind::Primary,
+                    l.pick("Reconnect", "Reconectar"),
+                    msg,
+                )
+            }
         });
-        let edit = button_for(
+        let toggle = match c.toggle {
+            Toggle::Mount => icon_button(
+                pal,
+                Symbol::Mount,
+                24.0,
+                Kind::Soft,
+                l.pick("Mount", "Montar"),
+                c.toggle_on.then_some(Message::Toggle(i)),
+            ),
+            Toggle::Unmount => icon_button(
+                pal,
+                Symbol::Unmount,
+                24.0,
+                Kind::Secondary,
+                l.pick("Unmount", "Desmontar"),
+                c.toggle_on.then_some(Message::Toggle(i)),
+            ),
+        };
+        let edit = icon_button(
             pal,
-            l.pick("Edit", "Editar"),
+            Symbol::Edit,
+            24.0,
             if self.selected == Some(i) {
                 Kind::Selected
             } else {
                 Kind::Plain
             },
+            l.pick("Edit", "Editar"),
             Some(Message::Edit(i)),
         );
         container(
             row![
-                icon,
+                drive,
                 info,
-                Column::new()
+                Row::new()
                     .push_maybe(reconnect)
                     .push(toggle)
                     .push(edit)
-                    .spacing(6)
-                    .align_x(iced::Center)
+                    .spacing(8)
+                    .align_y(Vertical::Center),
             ]
-            .spacing(12)
+            .spacing(16)
             .align_y(Vertical::Center),
         )
         .padding([14, 16])
@@ -639,6 +745,82 @@ impl App {
             .padding([22, 25])
             .width(Fill)
             .style(style::surface(p))
+    }
+
+    fn licenses_modal(&self) -> Ui<'_> {
+        use licenses::*;
+        let p = self.mode.palette();
+        let l = self.lang;
+        let link = |url: &'static str| {
+            text(url)
+                .size(13)
+                .font(Font::MONOSPACE)
+                .color(p.accent_text)
+        };
+        let mut deps = Column::new().spacing(3);
+        for (name, version, license) in CRATES {
+            deps = deps.push(
+                row![
+                    text(name)
+                        .size(13)
+                        .font(Font::MONOSPACE)
+                        .width(Length::FillPortion(4)),
+                    text(version)
+                        .size(13)
+                        .font(Font::MONOSPACE)
+                        .color(p.sub)
+                        .width(Length::FillPortion(4)),
+                    text(license)
+                        .size(13)
+                        .color(p.accent_text)
+                        .width(Length::FillPortion(4)),
+                ]
+                .spacing(8),
+            );
+        }
+        let body = column![
+            spaced(p, "NetDisk"),
+            text(l.pick("NetDisk's original source is licensed under GPL-3.0-only (GNU General Public License version 3 only, not “or later”). No WinFsp-specific exception is granted.", "El código original de NetDisk se licencia bajo GPL-3.0-only (Licencia Pública General de GNU versión 3 únicamente, no «o posterior»). No se concede ninguna excepción específica para WinFsp.")).size(14),
+            spaced(p, "WinFsp"),
+            text(WINFSP).size(14),
+            link(WINFSP_URL),
+            text(l.pick("NetDisk uses WinFsp through the winfsp-rs bindings, which are licensed GPLv3:", "NetDisk usa WinFsp mediante los bindings winfsp-rs, licenciados GPLv3:")).size(14),
+            link(WINFSP_RS_URL),
+            spaced(p, l.pick("Direct dependencies", "Dependencias directas")),
+            faint(p, l.pick("Version locked in Cargo.lock and license declared by that crate version. Transitive dependencies are not listed.", "Versión fijada en Cargo.lock y licencia declarada por esa versión del crate. No se listan las dependencias transitivas."), 13),
+            deps,
+            spaced(p, l.pick("GNU General Public License, version 3", "Licencia Pública General de GNU, versión 3")),
+            text(GPL).size(12).font(Font::MONOSPACE),
+        ]
+        .spacing(10);
+        let card = column![
+            row![
+                text(l.pick("Licenses", "Licencias"))
+                    .size(23)
+                    .font(SEMI)
+                    .width(Fill),
+                button_for(
+                    p,
+                    l.pick("Close", "Cerrar"),
+                    Kind::Secondary,
+                    Some(Message::LicensesClose)
+                ),
+            ]
+            .align_y(Vertical::Center),
+            scrollable(container(body).padding([0, 14])).height(Fill),
+        ]
+        .spacing(14);
+        container(
+            container(card)
+                .padding([22, 25])
+                .max_width(760)
+                .height(Fill)
+                .style(style::surface(p)),
+        )
+        .center(Fill)
+        .padding(20)
+        .style(style::backdrop(p))
+        .into()
     }
 
     fn modal<'a>(&'a self, prompt: &'a Prompt) -> Ui<'a> {

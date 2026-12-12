@@ -1,4 +1,4 @@
-# NetDisk — bilingual Windows panel | feature/netdisk-windows
+# NetDisk — bilingual Windows panel | feature/netdisk-panel
 Location: odd/tasks/netdisk-panel.md | ask-on-risk | Windows MSVC cargo test --locked, cargo build --release --locked
 Forecast 1400 authored lines across restore, language and panel slices; no publishing.
 
@@ -11,9 +11,10 @@ S5. “y en cuanto a las cards de los discos, quita la fila de "Sin montar" y "P
 
 ## Tasks
 T1 S1 | worker (context) | done | restore and redraw | 613d6fc; 86 lines, medium under_budget. Windows 196/196 on each of three restores, 117 panel tests passed.
-T2 S2 | workers (context, parallel) | in progress | localize application and backend notices | pending
-T3 S3–S5 | worker (context, depends on T2) | pending | icon actions, licenses, empty and scrolling views | pending
+T2 S2 | workers (context, parallel) | done | localize application and backend notices | c79c743 + ecb3639, e2715fd
+T3 S3–S5 | workers (context, vector drawing + view) | in progress | icon actions, licenses, empty and scrolling views | pending
 
 ## Log
 L1 en la aplicacion real, si te fijas, se parece al diseño que has planteado en design pero faltan cosas, no se ven bien los iconos de los discos, etc. con respecto a la licencia del software del que dependemos, deberia estar en un modal que aparezca si se hace click en un icono pequeño que sea como un "Licencias" justo donde pone "Este Equipo" y quitamos eso de "Este Equipo". Cuando la app es virgen que no tiene nada configurado, sale el boton de "Crear disco" de siempre y uno donde la lista de discos. no tiene mucho sentido, yo en ese caso quitaria los dos botones y pondria uno centrado con el "crear disco", asi evitamos una UI fea y redundada. Por cierto, la lista de discos debe tener scroll para que sea mas bonita si crece la lista por haber muchos discos. y en cuanto a las cards de los discos, quita la fila de "Sin montar" y "Pedir contraseña" dejando solo la del nombre y la ruta. los botones de "montar y editar" que esten uno al lado del otro en la misma fila y centrados en la card, ademas, en lugar del texto que sean iconos. lo mismo con el de crear disco, que tambien sea icono, es mejor iconos que textos. y la aplicacion que este en ingles por defecto y como segundo idioma el español.
 L2 2026-12-12 Follow-up to odd/tasks/netdisk-reliability.md. Windows synthetic dark panel RED: 196 sampled dark pixels before X, 0 on restore. Resizing restored content; WM_PAINT alone did not. Use isolated synthetic data only.
+L3 T2: 217 tests + two opt-in mounts passed. WinFsp cached localization recheck passed (compile-only RED). Launch validated both languages via panel and tray. Original 2338-line review exceeded budget; split on feature/netdisk-panel (735 + 1605 lines), authorization to recover scope for profile.rs, both high_risk reviews approved. e2715fd tree matches verified 69b6d7a exactly.

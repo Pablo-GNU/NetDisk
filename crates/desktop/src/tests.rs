@@ -2449,3 +2449,254 @@ fn every_screen_builds_in_both_languages() {
         let _ = e.view();
     }
 }
+
+// ---- licenses window, empty state and card controls ----
+
+#[test]
+fn licenses_window_opens_and_closes_with_button_and_escape() {
+    let (mut a, _d) = app(&[]);
+    assert!(!a.licenses);
+    let _ = a.update(Message::Licenses);
+    assert!(a.licenses);
+    let _ = a.view(); // both palettes and languages build the window
+    let _ = a.update(Message::Escape);
+    assert!(!a.licenses);
+    let _ = a.update(Message::Licenses);
+    let _ = a.update(Message::LicensesClose);
+    assert!(!a.licenses);
+    for (mode, lang) in [
+        (Mode::Light, Language::Spanish),
+        (Mode::Dark, Language::English),
+    ] {
+        a.mode = mode;
+        a.lang = lang;
+        let _ = a.update(Message::Licenses);
+        let _ = a.view();
+        let _ = a.update(Message::LicensesClose);
+    }
+}
+
+#[test]
+fn licenses_escape_leaves_the_editor_and_the_notice_alone() {
+    let (mut a, _d) = app(&[ask("A", 'E')]);
+    a.notice = Some(Notice {
+        text: "kept".into(),
+        error: true,
+    });
+    let _ = a.update(Message::Licenses);
+    let _ = a.update(Message::Escape);
+    assert!(!a.licenses && matches!(a.panel, Panel::Edit { .. }));
+    assert_eq!(a.notice.as_ref().map(|n| n.text.as_str()), Some("kept"));
+    let _ = a.update(Message::Escape); // now it is the editor's turn
+    assert!(matches!(a.panel, Panel::Empty));
+}
+
+#[test]
+fn licenses_never_replace_a_prompt_nor_start_a_mount() {
+    let (mut a, _d) = app(&[ask("A", 'E')]);
+    let _ = a.update(Message::Toggle(0));
+    assert!(matches!(a.prompt, Some(Prompt::Secret { .. })));
+    let _ = a.update(Message::Licenses);
+    assert!(!a.licenses && matches!(a.prompt, Some(Prompt::Secret { .. })));
+    assert!(a.pending.is_none());
+    // A prompt that arrives over the open window is answered first by Escape.
+    let _ = a.update(Message::PromptCancel);
+    let _ = a.update(Message::Licenses);
+    let _ = a.update(Message::Toggle(0));
+    assert!(a.licenses && a.prompt.is_some());
+    let _ = a.update(Message::Escape);
+    assert!(a.licenses && a.prompt.is_none() && a.pending.is_none());
+    assert!(matches!(a.slots[0], Slot::Idle));
+    let _ = a.update(Message::Escape);
+    assert!(!a.licenses);
+}
+
+#[test]
+fn licenses_text_is_the_real_one() {
+    use crate::view::licenses::*;
+    assert!(GPL.trim_start().starts_with("GNU GENERAL PUBLIC LICENSE"));
+    assert_eq!(
+        WINFSP,
+        "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos"
+    );
+    assert_eq!(WINFSP_URL, "https://github.com/winfsp/winfsp");
+    let lock = include_str!("../../../Cargo.lock");
+    for (name, version, license) in CRATES {
+        let entry = format!("name = \"{name}\"\nversion = \"{version}\"\n");
+        assert!(
+            lock.contains(&entry),
+            "{name} {version} is not what Cargo.lock locks"
+        );
+        assert!(!license.is_empty());
+    }
+    let gpl = |n: &str| CRATES.iter().any(|c| c.0 == n && c.2 == "GPL-3.0");
+    assert!(gpl("winfsp") && gpl("winfsp-sys"));
+}
+
+#[test]
+fn first_run_shows_one_create_call_to_action() {
+    let (mut a, _d) = app(&[]);
+    assert!(a.first_run());
+    let _ = a.view();
+    let _ = a.update(Message::Create);
+    assert!(!a.first_run() && matches!(a.panel, Panel::Edit { index: None, .. }));
+    let _ = a.view(); // the first editor is usable
+    let _ = a.update(Message::Close); // cancel returns to the empty state
+    assert!(a.first_run() && a.store.profiles().is_empty());
+    fill(&mut a, "Primero", 'E');
+    let _ = a.update(Message::Submit); // one submit creates it
+    assert_eq!(a.store.profiles().len(), 1);
+    assert!(!a.first_run());
+    let (with, _d) = app(&[ask("A", 'E')]);
+    assert!(!with.first_run());
+}
+
+#[test]
+fn card_shows_only_name_and_address_with_remote_path() {
+    use crate::view::identity;
+    let p = stored(&ask("Datos", 'E'));
+    assert_eq!(identity(&p), "dev@10.0.0.1:22/datos");
+    let root = Profile {
+        root: "/".into(),
+        ..p.clone()
+    };
+    assert_eq!(identity(&root), "dev@10.0.0.1:22/");
+    let bare = Profile {
+        root: "x/y".into(),
+        ..p
+    };
+    assert_eq!(identity(&bare), "dev@10.0.0.1:22/x/y");
+}
+
+#[test]
+fn card_has_no_status_row_nor_auth_label_in_normal_states() {
+    let (mut a, _d) = app(&[ask("A", 'E'), saved("B", 'F'), keyed("C", 'G')]);
+    for lang in [Language::English, Language::Spanish] {
+        a.lang = lang;
+        for i in 0..3 {
+            assert!(a.status_note(i).is_none(), "idle disk {i} shows a row");
+        }
+        let profile = a.store.profiles()[0].clone();
+        a.slots[0] = Slot::Mounted {
+            profile,
+            preferred: 'E',
+            guard: Some(Box::new(Ends(Teardown::Released))),
+        };
+        assert!(a.status_note(0).is_none());
+        let _ = a.view();
+    }
+}
+
+#[test]
+fn card_keeps_every_exceptional_state_visible_in_both_languages() {
+    let (mut a, _d) = app(&[ask("A", 'E')]);
+    let profile = a.store.profiles()[0].clone();
+    let auth = ["password", "contraseña", "private key", "clave privada"];
+    let mut seen = Vec::new();
+    for lang in [Language::English, Language::Spanish] {
+        a.lang = lang;
+        let temporary = Profile {
+            letter: 'H',
+            ..profile.clone()
+        };
+        a.slots[0] = Slot::Mounted {
+            profile: temporary,
+            preferred: 'E',
+            guard: Some(Box::new(Ends(Teardown::Released))),
+        };
+        let (note, tone) = a.status_note(0).expect("temporary letter");
+        assert!(note.contains('H') && note.contains('E'));
+        seen.push(note);
+        assert_eq!(tone, crate::style::Tone::On);
+        a.slots[0] = Slot::Lost {
+            profile: profile.clone(),
+            preferred: 'E',
+            guard: None,
+            warning: None,
+        };
+        assert_eq!(a.status_note(0).unwrap().1, crate::style::Tone::Warn);
+        seen.push(a.status_note(0).unwrap().0);
+        a.slots[0] = Slot::Lost {
+            profile: profile.clone(),
+            preferred: 'E',
+            guard: None,
+            warning: Some("w".into()),
+        };
+        assert_eq!(a.status_note(0).unwrap().1, crate::style::Tone::Danger);
+        seen.push(a.status_note(0).unwrap().0);
+        a.slots[0] = Slot::Unconfirmed {
+            profile: profile.clone(),
+        };
+        assert_eq!(a.status_note(0).unwrap().1, crate::style::Tone::Warn);
+        seen.push(a.status_note(0).unwrap().0);
+        a.slots[0] = Slot::Idle;
+        a.pending = Some(Pending {
+            index: 0,
+            op: Op::Unmount,
+        });
+        seen.push(a.status_note(0).unwrap().0);
+        a.pending = None;
+        let _ = a.view();
+        for note in seen.drain(..) {
+            assert!(
+                !auth.iter().any(|w| note.to_lowercase().contains(w)),
+                "{note}"
+            );
+        }
+    }
+}
+
+#[test]
+fn card_buttons_keep_the_old_safety_gating() {
+    use crate::view::Toggle;
+    let (mut a, _d) = app(&[ask("A", 'E')]);
+    let profile = a.store.profiles()[0].clone();
+    let c = a.controls(0);
+    assert_eq!(
+        (c.toggle, c.toggle_on, c.reconnect),
+        (Toggle::Mount, true, None)
+    );
+    // A prompt or an operation in flight disables everything that mounts or unmounts.
+    a.pending = Some(Pending {
+        index: 0,
+        op: Op::Unmount,
+    });
+    assert!(!a.controls(0).toggle_on);
+    a.pending = None;
+    a.slots[0] = Slot::Mounted {
+        profile: profile.clone(),
+        preferred: 'E',
+        guard: Some(Box::new(Ends(Teardown::Released))),
+    };
+    let c = a.controls(0);
+    assert_eq!((c.toggle, c.toggle_on), (Toggle::Unmount, true));
+    a.slots[0] = Slot::Unconfirmed {
+        profile: profile.clone(),
+    };
+    assert!(!a.controls(0).toggle_on);
+    a.slots[0] = Slot::Lost {
+        profile: profile.clone(),
+        preferred: 'E',
+        guard: None,
+        warning: None,
+    };
+    let c = a.controls(0);
+    assert_eq!(
+        (c.toggle, c.reconnect, c.reconnect_on),
+        (Toggle::Unmount, Some(false), true)
+    );
+    a.slots[0] = Slot::Lost {
+        profile,
+        preferred: 'E',
+        guard: None,
+        warning: Some("w".into()),
+    };
+    assert_eq!(a.controls(0).reconnect, Some(true));
+    a.prompt = Some(Prompt::Release {
+        purpose: Purpose::Unmount,
+        disks: vec![0],
+        asked: 0,
+    });
+    let c = a.controls(0);
+    assert!(!c.toggle_on && !c.reconnect_on);
+}

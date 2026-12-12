@@ -14,8 +14,9 @@ netdisk-drive = { path = "../drive" }
 netdisk-ssh = { path = "../ssh" }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 zeroize = "1"
-iced = { version = "0.13.1", default-features = false, features = ["tiny-skia", "tokio", "canvas"] }
+iced = { version = "0.13.1", default-features = false, features = ["tiny-skia", "tokio", "image-without-codecs"] }
 rfd = "0.15"
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 
 # Only for the opt-in loopback integration test in src/main.rs; all already locked.
 [dev-dependencies]

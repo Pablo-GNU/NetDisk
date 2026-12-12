@@ -138,6 +138,17 @@ pub fn pill(p: Pal, t: Tone) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// Tooltip bubble of the icon buttons.
+pub fn tip(p: Pal) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        text_color: Some(p.ink),
+        background: Some(p.panel.into()),
+        border: border(p.accent, 6.0),
+        shadow: shade(p),
+        ..Default::default()
+    }
+}
+
 pub fn dot(color: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(color.into()),
@@ -158,21 +169,6 @@ pub fn bar(color: Color) -> impl Fn(&Theme) -> container::Style {
             ..Default::default()
         },
         ..Default::default()
-    }
-}
-
-pub fn drive(p: Pal, t: Tone) -> impl Fn(&Theme) -> container::Style {
-    move |_| {
-        let (fg, bg) = tone(p, t);
-        container::Style {
-            text_color: Some(fg),
-            background: Some(bg.into()),
-            border: Border {
-                width: if t == Tone::Off { 1.0 } else { 2.0 },
-                ..border(if t == Tone::Off { p.line } else { fg }, 6.0)
-            },
-            ..Default::default()
-        }
     }
 }
 

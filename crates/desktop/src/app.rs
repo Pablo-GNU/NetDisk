@@ -115,6 +115,9 @@ pub enum Message {
     SetLanguage(Language),
     Escape,
     Focus(bool),
+    /// Header icon: open the licenses window (never over a prompt).
+    Licenses,
+    LicensesClose,
 }
 
 pub enum Slot {
@@ -232,6 +235,8 @@ pub struct App {
     pub pending: Option<Pending>,
     pub prompt: Option<Prompt>,
     pub panel: Panel,
+    /// The licenses window is open. Only a view: it never owns state a mount depends on.
+    pub(crate) licenses: bool,
     pub selected: Option<usize>,
     pub notice: Option<Notice>,
     /// The window asked to close and mounts are still being released.
@@ -270,6 +275,7 @@ impl App {
             pending: None,
             prompt: None,
             panel: Panel::Empty,
+            licenses: false,
             selected: None,
             notice: None,
             closing: false,
@@ -605,6 +611,10 @@ impl App {
                 return text_input::focus(NAME_INPUT);
             }
             Message::Edit(_) => {}
+            Message::Licenses => self.licenses |= self.prompt.is_none(),
+            Message::LicensesClose => self.licenses = false,
+            // A prompt answers Escape first; then the licenses window; then the editor.
+            Message::Escape if self.prompt.is_none() && self.licenses => self.licenses = false,
             Message::Close | Message::Escape if self.prompt.is_none() => {
                 self.panel = Panel::Empty;
                 self.selected = None;
