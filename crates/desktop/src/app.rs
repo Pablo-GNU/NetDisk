@@ -2,6 +2,7 @@
 //! effects are the `Task`s returned by `update`, which tests never run.
 
 use crate::form::{Field, Form, LETTERS, Method};
+use crate::theme::{Mode, Preference};
 use crate::tray::{Action, Snapshot, Tray};
 use iced::futures::channel::{mpsc::UnboundedReceiver, oneshot};
 use iced::widget::text_input;
@@ -101,6 +102,8 @@ pub enum Message {
     ConsentYes,
     Tray(Action),
     Dismiss,
+    /// Header switch: show this theme and remember it.
+    SetTheme(Mode),
     Escape,
     Focus(bool),
 }
@@ -224,6 +227,8 @@ pub struct App {
     pub(crate) published: Option<Snapshot>,
     /// Windows' bitmap of letters in use (bit 0 is `A:`); tests supply their own.
     pub(crate) drives: fn() -> u32,
+    pub(crate) mode: Mode,
+    theme_file: Preference,
 }
 
 impl App {
@@ -246,11 +251,24 @@ impl App {
             notice_seq: 0,
             published: None,
             drives: logical_drives,
+            mode: Mode::default(),
+            theme_file: Preference::unavailable(),
         };
         if !app.slots.is_empty() {
             app.open(0);
         }
         app
+    }
+
+    /// Starts with the remembered theme. Only reads: nothing is written until the user switches.
+    pub(crate) fn with_theme(mut self, file: Preference) -> Self {
+        self.mode = file.load();
+        self.theme_file = file;
+        self
+    }
+
+    pub fn theme(&self) -> iced::Theme {
+        crate::style::theme(self.mode)
     }
 
     /// Attaches the notification-area icon, or explains why the X will quit instead.
@@ -410,6 +428,20 @@ impl App {
         });
     }
 
+    fn set_theme(&mut self, mode: Mode) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        // The switch always applies; if it cannot be remembered, say so, but never over
+        // the notices that explain how a shutdown ended.
+        if let Err(why) = self.theme_file.save(mode)
+            && !self.closing
+        {
+            self.info(why);
+        }
+    }
+
     fn fail(&mut self, text: impl Into<String>) {
         self.notice_seq += 1;
         self.notice = Some(Notice {
@@ -510,6 +542,7 @@ impl App {
             Message::ConsentYes => return self.consent_yes(),
             Message::Tray(action) => return self.tray_action(action),
             Message::Dismiss => self.notice = None,
+            Message::SetTheme(mode) => self.set_theme(mode),
             Message::Focus(next) => {
                 return if next {
                     iced::widget::focus_next()

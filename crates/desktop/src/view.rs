@@ -2,13 +2,14 @@
 
 use crate::app::*;
 use crate::form::{Field, Form, Method};
-use crate::style::{self, Kind};
+use crate::style::{self, Kind, Tone};
+use crate::theme::{Mode, Pal};
 use iced::font::Weight;
 use iced::widget::{
     Column, Space, button, checkbox, column, container, opaque, pick_list, row, scrollable, stack,
     text, text_input,
 };
-use iced::{Element, Fill, Font, Length, Theme, alignment::Vertical};
+use iced::{Element, Fill, Font, Length, alignment::Vertical};
 use netdisk::profile::{Auth, Profile};
 use std::fmt;
 
@@ -22,6 +23,26 @@ const SEMI: Font = Font {
     weight: Weight::Semibold,
     ..Font::DEFAULT
 };
+const SLANT: Font = Font {
+    weight: Weight::Bold,
+    style: iced::font::Style::Italic,
+    ..Font::DEFAULT
+};
+
+const WINFSP: &str = "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos";
+const WINFSP_URL: &str = "https://github.com/winfsp/winfsp";
+
+/// Small caps label with thin spaces between letters: the instrument-panel caption.
+fn spaced<'a>(p: Pal, label: &str) -> text::Text<'a> {
+    let mut out = String::new();
+    for c in label.to_uppercase().chars() {
+        if !out.is_empty() && c != ' ' && !out.ends_with('\u{2002}') {
+            out.push('\u{2009}');
+        }
+        out.push(if c == ' ' { '\u{2002}' } else { c });
+    }
+    text(out).size(11).font(SEMI).color(p.sub)
+}
 
 #[derive(Clone, Copy, PartialEq)]
 struct Letter(char);
@@ -32,18 +53,19 @@ impl fmt::Display for Letter {
     }
 }
 
-fn faint<'a>(t: impl text::IntoFragment<'a>, size: u16) -> text::Text<'a> {
-    text(t).size(size).color(style::SUB)
+fn faint<'a>(p: Pal, t: impl text::IntoFragment<'a>, size: u16) -> text::Text<'a> {
+    text(t).size(size).color(p.sub)
 }
 
 fn button_for<'a>(
+    p: Pal,
     label: &'a str,
     kind: Kind,
     msg: Option<Message>,
 ) -> iced::widget::Button<'a, Message> {
     button(text(label).size(14).font(SEMI).center())
         .padding([10, 16])
-        .style(style::action(kind))
+        .style(style::action(p, kind))
         .on_press_maybe(msg)
 }
 
@@ -61,38 +83,70 @@ impl App {
     }
 
     fn header(&self) -> Ui<'_> {
-        let logo = container(text("N").size(20).font(BOLD).color(style::WHITE).center())
-            .center(36)
-            .style(|_: &Theme| container::Style {
-                background: Some(style::ACTION.into()),
-                border: iced::Border {
-                    radius: 10.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            });
+        let p = self.mode.palette();
+        // Cut-corner disk of the application icon: slanted N, lime status marks.
+        let logo = container(
+            column![
+                text("N").size(22).font(SLANT).center(),
+                row![
+                    container(Space::new(4, 4)).style(style::dot(p.ok)),
+                    Space::with_width(Fill),
+                    container(Space::new(12, 3)).style(style::bar(p.sub)),
+                ]
+                .align_y(Vertical::Center),
+            ]
+            .spacing(0)
+            .align_x(iced::Center)
+            .width(Fill),
+        )
+        .padding([2, 6])
+        .center_x(Length::Fixed(44.0))
+        .center_y(Length::Fixed(40.0))
+        .style(style::brand(p));
+        let switch = |label: &'static str, mode: Mode| {
+            let kind = if self.mode == mode {
+                Kind::Selected
+            } else {
+                Kind::Plain
+            };
+            button(text(label).size(13).font(SEMI).center())
+                .padding([5, 12])
+                .style(style::action(p, kind))
+                .on_press(Message::SetTheme(mode))
+        };
         container(
             row![
                 logo,
-                text("NetDisk").size(21).font(BOLD),
+                column![
+                    text("NetDisk").size(21).font(BOLD),
+                    spaced(p, "Unidades SSH · SFTP"),
+                ]
+                .spacing(1),
                 Space::with_width(Fill),
-                faint("Este equipo", 14)
+                spaced(p, "Tema"),
+                container(
+                    row![switch("Claro", Mode::Light), switch("Oscuro", Mode::Dark)].spacing(2)
+                )
+                .padding(3)
+                .style(style::inset(p)),
+                faint(p, "Este equipo", 14),
             ]
-            .spacing(10)
+            .spacing(12)
             .align_y(Vertical::Center),
         )
-        .padding([14, 28])
+        .padding([12, 28])
         .width(Fill)
-        .style(style::header)
+        .style(style::header(p))
         .into()
     }
 
     fn main(&self) -> Ui<'_> {
+        let p = self.mode.palette();
         let busy = self.pending.is_some();
         let intro = row![
             text("Mis discos").size(28).font(BOLD),
             Space::with_width(Fill),
-            button_for("Crear disco", Kind::Primary, Some(Message::Create)),
+            button_for(p, "Crear disco", Kind::Primary, Some(Message::Create)),
         ]
         .align_y(Vertical::Center);
         let mut page = Column::new().spacing(16).push(intro);
@@ -101,13 +155,13 @@ impl App {
                 container(
                     row![
                         text(&n.text).size(14).width(Fill),
-                        button_for("Cerrar", Kind::Plain, Some(Message::Dismiss)),
+                        button_for(p, "Cerrar", Kind::Plain, Some(Message::Dismiss)),
                     ]
                     .align_y(Vertical::Center),
                 )
                 .padding([6, 14])
                 .width(Fill)
-                .style(style::notice(n.error)),
+                .style(style::notice(p, n.error)),
             );
         }
         let body = row![
@@ -120,14 +174,16 @@ impl App {
             .iter()
             .filter(|s| matches!(s, Slot::Mounted { .. }))
             .count();
-        let footer = row![
-            container(Space::new(7, 7)).style(style::dot(style::GREEN)),
+        let status = row![
+            container(Space::new(7, 7)).style(style::dot(if mounted > 0 { p.ok } else { p.sub })),
             faint(
+                p,
                 format!("{mounted} de {} discos montados", self.slots.len()),
                 13
             ),
             Space::with_width(Fill),
             faint(
+                p,
                 if busy {
                     "Operación en curso…"
                 } else {
@@ -138,6 +194,15 @@ impl App {
         ]
         .spacing(8)
         .align_y(Vertical::Center);
+        let credits = row![
+            text(WINFSP).size(11).color(p.sub),
+            text(WINFSP_URL)
+                .size(11)
+                .font(Font::MONOSPACE)
+                .color(p.accent_text),
+        ]
+        .spacing(10);
+        let footer = column![status, credits].spacing(3);
         let page = page.push(scrollable(body).height(Fill)).push(footer);
         container(container(page).max_width(1120))
             .center_x(Fill)
@@ -147,48 +212,50 @@ impl App {
     }
 
     fn list(&self) -> container::Container<'_, Message> {
+        let p = self.mode.palette();
         let profiles = self.store.profiles();
         if profiles.is_empty() {
             return container(
                 column![
                     text("Todavía no hay discos").size(18).font(SEMI),
-                    faint("Crea un disco para montar una carpeta de un servidor SSH como unidad de Windows.", 14),
-                    button_for("Crear disco", Kind::Primary, Some(Message::Create)),
+                    faint(p, "Crea un disco para montar una carpeta de un servidor SSH como unidad de Windows.", 14),
+                    button_for(p, "Crear disco", Kind::Primary, Some(Message::Create)),
                 ]
                 .spacing(10)
                 .align_x(iced::Center),
             )
             .padding(40)
             .center_x(Fill)
-            .style(style::surface);
+            .style(style::surface(p));
         }
         let entries = profiles.iter().enumerate().map(|(i, p)| self.entry(i, p));
         container(Column::with_children(entries).spacing(10))
     }
 
     fn entry<'a>(&'a self, i: usize, p: &'a Profile) -> Ui<'a> {
-        let (state, on) = match (&self.slots[i], &self.pending) {
+        let pal = self.mode.palette();
+        let (state, tone) = match (&self.slots[i], &self.pending) {
             (
                 _,
                 Some(Pending {
                     index,
                     op: Op::Mount { .. },
                 }),
-            ) if *index == i => ("Montando…".to_owned(), false),
+            ) if *index == i => ("Montando…".to_owned(), Tone::Off),
             (
                 _,
                 Some(Pending {
                     index,
                     op: Op::Unmount,
                 }),
-            ) if *index == i => ("Desmontando…".to_owned(), true),
+            ) if *index == i => ("Desmontando…".to_owned(), Tone::On),
             (
                 _,
                 Some(Pending {
                     index,
                     op: Op::Reconnect,
                 }),
-            ) if *index == i => ("Reconectando…".to_owned(), false),
+            ) if *index == i => ("Reconectando…".to_owned(), Tone::Off),
             (
                 Slot::Lost {
                     profile,
@@ -201,30 +268,33 @@ impl App {
                     "Desconectado · {}: sin conexión con el servidor",
                     profile.letter
                 ),
-                false,
+                Tone::Warn,
             ),
             (Slot::Lost { profile, .. }, _) => (
                 format!(
                     "Desconectado · {}: escrituras sin confirmar",
                     profile.letter
                 ),
-                false,
+                Tone::Danger,
             ),
             (Slot::Mounted { profile, .. }, _) if self.has_pending_changes(i) => (
                 format!("Montado en {}: · cambios sin aplicar", profile.letter),
-                true,
+                Tone::On,
             ),
-            (Slot::Mounted { profile, .. }, _) => (format!("Montado en {}:", profile.letter), true),
+            (Slot::Mounted { profile, .. }, _) => {
+                (format!("Montado en {}:", profile.letter), Tone::On)
+            }
             (Slot::Unconfirmed { profile }, _) => (
                 format!(
                     "Desmontaje sin confirmar · {}: puede seguir montada",
                     profile.letter
                 ),
-                false,
+                Tone::Warn,
             ),
-            (Slot::Idle, _) => ("Sin montar".to_owned(), false),
+            (Slot::Idle, _) => ("Sin montar".to_owned(), Tone::Off),
         };
         let mounted = matches!(self.slots[i], Slot::Mounted { .. });
+        let (tone_fg, _) = style::tone(pal, tone);
         let unconfirmed = matches!(self.slots[i], Slot::Unconfirmed { .. });
         let lost = match &self.slots[i] {
             Slot::Lost { warning, .. } => Some(warning.is_some()),
@@ -239,22 +309,18 @@ impl App {
         let icon = container(
             column![
                 text(format!("{}:", p.letter)).size(16).font(BOLD).center(),
-                container(Space::new(5, 5)).style(style::dot(if mounted {
-                    color_on()
-                } else {
-                    style::WHITE
-                })),
+                container(Space::new(5, 5)).style(style::dot(tone_fg)),
             ]
             .spacing(2)
             .align_x(iced::Center),
         )
         .center(Length::Fixed(46.0))
-        .style(style::drive(mounted));
+        .style(style::drive(pal, tone));
         // The release warning belongs to the disk: it stays here when the banner changes.
         let warning = match &self.slots[i] {
             Slot::Lost {
                 warning: Some(w), ..
-            } => Some(text(w.as_str()).size(13).color(style::DANGER)),
+            } => Some(text(w.as_str()).size(13).color(pal.danger)),
             _ => None,
         };
         let info = column![
@@ -262,23 +328,19 @@ impl App {
             text(address(p))
                 .size(13)
                 .font(Font::MONOSPACE)
-                .color(style::SUB),
+                .color(pal.accent_text),
             row![
                 container(
                     row![
-                        container(Space::new(7, 7)).style(style::dot(if on {
-                            style::GREEN
-                        } else {
-                            style::SUB
-                        })),
+                        container(Space::new(7, 7)).style(style::dot(tone_fg)),
                         text(state).size(13).font(SEMI)
                     ]
                     .spacing(7)
                     .align_y(Vertical::Center)
                 )
                 .padding([3, 10])
-                .style(style::pill(on)),
-                faint(access, 13),
+                .style(style::pill(pal, tone)),
+                faint(pal, access, 13),
             ]
             .spacing(10)
             .align_y(Vertical::Center),
@@ -287,6 +349,7 @@ impl App {
         .spacing(4)
         .width(Fill);
         let toggle = button_for(
+            pal,
             if mounted || lost.is_some() {
                 "Desmontar"
             } else {
@@ -302,6 +365,7 @@ impl App {
         .width(112);
         let reconnect = lost.map(|warned| {
             button_for(
+                pal,
                 if warned {
                     "Reconocer y reconectar"
                 } else {
@@ -312,6 +376,7 @@ impl App {
             )
         });
         let edit = button_for(
+            pal,
             "Editar",
             if self.selected == Some(i) {
                 Kind::Selected
@@ -336,21 +401,22 @@ impl App {
         )
         .padding([14, 16])
         .width(Fill)
-        .style(style::entry(self.selected == Some(i)))
+        .style(style::entry(pal, self.selected == Some(i)))
         .into()
     }
 
     fn editor(&self) -> container::Container<'_, Message> {
+        let p = self.mode.palette();
         let Panel::Edit { index, form, error } = &self.panel else {
             let hint = if self.store.profiles().is_empty() {
                 "Cuando crees un disco podrás configurarlo aquí."
             } else {
                 "Selecciona Editar en un disco o crea uno nuevo."
             };
-            return container(faint(hint, 14))
+            return container(faint(p, hint, 14))
                 .padding(28)
                 .width(Fill)
-                .style(style::surface);
+                .style(style::surface(p));
         };
         let fresh = index.is_none();
         let submit_label = if fresh {
@@ -361,11 +427,15 @@ impl App {
         let mut f = Column::new().spacing(12);
         f = f.push(
             row![
-                text(if fresh { "Crear disco" } else { "Editar disco" })
-                    .size(23)
-                    .font(SEMI)
-                    .width(Fill),
-                button_for("Cerrar", Kind::Plain, Some(Message::Close)),
+                column![
+                    spaced(p, "Configuración"),
+                    text(if fresh { "Crear disco" } else { "Editar disco" })
+                        .size(23)
+                        .font(SEMI),
+                ]
+                .spacing(2)
+                .width(Fill),
+                button_for(p, "Cerrar", Kind::Plain, Some(Message::Close)),
             ]
             .align_y(Vertical::Center),
         );
@@ -374,7 +444,7 @@ impl App {
                 container(text("Este disco está montado. Los cambios se aplicarán al desmontarlo y volver a montarlo.").size(14))
                     .padding([10, 12])
                     .width(Fill)
-                    .style(style::notice(false)),
+                    .style(style::notice(p, false)),
             );
         }
         let letters: Vec<Letter> = self.free_letters(*index).into_iter().map(Letter).collect();
@@ -382,14 +452,19 @@ impl App {
             .push(
                 row![
                     labeled(
+                        p,
                         "Nombre",
-                        input("Ej. Proyectos", &form.name, Field::Name).id(NAME_INPUT)
+                        input(p, "Ej. Proyectos", &form.name, Field::Name).id(NAME_INPUT)
                     )
                     .width(Fill),
                     labeled(
+                        p,
                         "Unidad",
                         pick_list(letters, form.letter.map(Letter), |l| Message::Letter(l.0))
                             .width(Fill)
+                            .padding(10)
+                            .style(style::pick(p))
+                            .menu_style(style::menu(p))
                     )
                     .width(104),
                 ]
@@ -398,40 +473,52 @@ impl App {
             .push(
                 row![
                     labeled(
+                        p,
                         "Servidor (IP)",
-                        input("192.168.1.24", &form.host, Field::Host)
+                        input(p, "192.168.1.24", &form.host, Field::Host)
                     )
                     .width(Fill),
-                    labeled("Puerto", input("22", &form.port, Field::Port)).width(104),
+                    labeled(p, "Puerto", input(p, "22", &form.port, Field::Port)).width(104),
                 ]
                 .spacing(14),
             )
             .push(
                 row![
-                    labeled("Usuario SSH", input("dev", &form.user, Field::User)).width(Fill),
-                    labeled("Carpeta remota", input("/datos", &form.root, Field::Root)).width(Fill),
+                    labeled(p, "Usuario SSH", input(p, "dev", &form.user, Field::User)).width(Fill),
+                    labeled(
+                        p,
+                        "Carpeta remota",
+                        input(p, "/datos", &form.root, Field::Root)
+                    )
+                    .width(Fill),
                 ]
                 .spacing(14),
             )
-            .push(auth_section(form));
+            .push(auth_section(p, form));
         if let Some(e) = error {
-            f = f.push(text(e).size(14).color(style::DANGER));
+            f = f.push(
+                container(text(e).size(14))
+                    .padding([8, 12])
+                    .width(Fill)
+                    .style(style::notice(p, true)),
+            );
         }
         f = f.push(
             row![
                 Space::with_width(Fill),
-                button_for("Cancelar", Kind::Secondary, Some(Message::Close)),
-                button_for(submit_label, Kind::Primary, Some(Message::Submit)),
+                button_for(p, "Cancelar", Kind::Secondary, Some(Message::Close)),
+                button_for(p, submit_label, Kind::Primary, Some(Message::Submit)),
             ]
             .spacing(10),
         );
         container(f)
             .padding([22, 25])
             .width(Fill)
-            .style(style::surface)
+            .style(style::surface(p))
     }
 
     fn modal<'a>(&'a self, prompt: &'a Prompt) -> Ui<'a> {
+        let p = self.mode.palette();
         let card: Ui<'a> = match prompt {
             Prompt::Secret { profile, input, .. } => {
                 let ask = matches!(profile.auth, Auth::Ask);
@@ -443,14 +530,14 @@ impl App {
                     .on_input(|s| Message::PromptInput(Secret::new(s)))
                     .on_submit(Message::PromptSubmit)
                     .padding(10)
-                    .style(style::input);
+                    .style(style::input(p));
                 column![
                     text(format!("Montar {} ({}:)", profile.name, profile.letter)).size(23).font(SEMI),
                     container(text(format!("{} · {}", address(profile), profile.root)).size(13).font(Font::MONOSPACE))
-                        .padding([8, 12]).width(Fill).style(style::notice(false)),
-                    labeled(label, field),
-                    faint(hint, 13),
-                    buttons("Cancelar", "Montar", Message::PromptCancel, (!(ask && input.is_empty())).then_some(Message::PromptSubmit)),
+                        .padding([8, 12]).width(Fill).style(style::notice(p, false)),
+                    labeled(p, label, field),
+                    faint(p, hint, 13),
+                    buttons(p, "Cancelar", "Montar", Message::PromptCancel, (!(ask && input.is_empty())).then_some(Message::PromptSubmit)),
                 ]
                 .spacing(12)
                 .into()
@@ -464,21 +551,21 @@ impl App {
                     Purpose::Reconnect => (format!("¿Desmontar {label} para reconectar?"), "Se libera la conexión anterior y después se vuelve a montar el disco."),
                     Purpose::Quit => (format!("¿Desmontar {label} y cerrar NetDisk?"), "NetDisk no se cierra ni desmonta nada hasta que confirmes todos los discos."),
                 };
-                let progress = (disks.len() > 1).then(|| faint(format!("Disco {} de {}", asked + 1, disks.len()), 13));
+                let progress = (disks.len() > 1).then(|| faint(p, format!("Disco {} de {}", asked + 1, disks.len()), 13));
                 column![
                     text(title).size(23).font(SEMI),
                     text(detail).size(14),
                 ]
                 .push_maybe(progress)
-                .push(buttons("No", "Sí", Message::PromptCancel, Some(Message::ConsentYes)))
+                .push(buttons(p, "No", "Sí", Message::PromptCancel, Some(Message::ConsentYes)))
                 .spacing(12)
                 .into()
             }
             Prompt::Trust { profile, fingerprint, .. } => column![
                 text("¿Confiar en este servidor?").size(23).font(SEMI),
                 text(format!("NetDisk no reconoce la huella de {}. Comprueba que coincide con la del servidor antes de continuar.", address(profile))).size(14),
-                container(text(fingerprint).size(14).font(Font::MONOSPACE)).padding([8, 12]).width(Fill).style(style::notice(false)),
-                buttons("Cancelar", "Confiar y montar", Message::PromptCancel, Some(Message::TrustAccept)),
+                container(text(fingerprint).size(14).font(Font::MONOSPACE)).padding([8, 12]).width(Fill).style(style::notice(p, false)),
+                buttons(p, "Cancelar", "Confiar y montar", Message::PromptCancel, Some(Message::TrustAccept)),
             ]
             .spacing(12)
             .into(),
@@ -487,49 +574,50 @@ impl App {
             container(card)
                 .padding([22, 25])
                 .max_width(528)
-                .style(style::surface),
+                .style(style::surface(p)),
         )
         .center(Fill)
         .padding(16)
-        .style(style::backdrop)
+        .style(style::backdrop(p))
         .into()
     }
 }
 
-fn color_on() -> iced::Color {
-    iced::color!(0x83ffd0)
-}
-
-fn buttons<'a>(cancel: &'a str, ok: &'a str, no: Message, yes: Option<Message>) -> Ui<'a> {
+fn buttons<'a>(p: Pal, cancel: &'a str, ok: &'a str, no: Message, yes: Option<Message>) -> Ui<'a> {
     row![
         Space::with_width(Fill),
-        button_for(cancel, Kind::Secondary, Some(no)),
-        button_for(ok, Kind::Primary, yes)
+        button_for(p, cancel, Kind::Secondary, Some(no)),
+        button_for(p, ok, Kind::Primary, yes)
     ]
     .spacing(10)
     .into()
 }
 
-fn labeled<'a>(label: &'a str, input: impl Into<Ui<'a>>) -> container::Container<'a, Message> {
-    container(column![text(label).size(14).font(SEMI), input.into()].spacing(6))
+fn labeled<'a>(p: Pal, label: &str, input: impl Into<Ui<'a>>) -> container::Container<'a, Message> {
+    container(column![spaced(p, label), input.into()].spacing(6))
 }
 
-fn input<'a>(hint: &'a str, value: &'a str, field: Field) -> text_input::TextInput<'a, Message> {
+fn input<'a>(
+    p: Pal,
+    hint: &'a str,
+    value: &'a str,
+    field: Field,
+) -> text_input::TextInput<'a, Message> {
     text_input(hint, value)
         .on_input(move |s| Message::Text(field, s))
         .on_submit(Message::Submit)
         .padding(10)
-        .style(style::input)
+        .style(style::input(p))
 }
 
-fn auth_section(form: &Form) -> Ui<'_> {
+fn auth_section(p: Pal, form: &Form) -> Ui<'_> {
     let tab = |label: &'static str, method| {
         let kind = if form.method == method {
             Kind::Selected
         } else {
             Kind::Plain
         };
-        button_for(label, kind, Some(Message::Method(method))).width(Fill)
+        button_for(p, label, kind, Some(Message::Method(method))).width(Fill)
     };
     let methods = container(
         row![
@@ -539,20 +627,13 @@ fn auth_section(form: &Form) -> Ui<'_> {
         .spacing(4),
     )
     .padding(4)
-    .style(|_: &Theme| container::Style {
-        background: Some(style::BG.into()),
-        border: iced::Border {
-            color: style::LINE,
-            width: 1.0,
-            radius: 10.0.into(),
-        },
-        ..Default::default()
-    });
+    .style(style::inset(p));
     let detail: Ui<'_> = match form.method {
         Method::Password => {
             let mut c = column![
                 checkbox("Guardar contraseña en Windows", form.save)
                     .on_toggle(Message::SaveToggled)
+                    .style(style::check(p))
             ]
             .spacing(8);
             if form.save {
@@ -563,17 +644,19 @@ fn auth_section(form: &Form) -> Ui<'_> {
                 };
                 c = c
                     .push(labeled(
+                        p,
                         "Contraseña SSH",
                         text_input("", form.password.as_str())
                             .secure(true)
                             .on_input(|s| Message::Password(Secret::new(s)))
                             .on_submit(Message::Submit)
                             .padding(10)
-                            .style(style::input),
+                            .style(style::input(p)),
                     ))
-                    .push(faint(hint, 13));
+                    .push(faint(p, hint, 13));
             } else {
                 c = c.push(faint(
+                    p,
                     "Se pedirá la contraseña cada vez que montes este disco.",
                     13,
                 ));
@@ -588,17 +671,17 @@ fn auth_section(form: &Form) -> Ui<'_> {
                 .unwrap_or_default();
             column![
                 row![
-                    labeled("Ruta de la clave privada", text_input("Selecciona un archivo", &shown).padding(10).style(style::input)).width(Fill),
-                    column![Space::with_height(Fill), button_for("Examinar…", Kind::Secondary, Some(Message::PickKey))].height(66),
+                    labeled(p, "Ruta de la clave privada", text_input("Selecciona un archivo", &shown).padding(10).style(style::input(p))).width(Fill),
+                    column![Space::with_height(Fill), button_for(p, "Examinar…", Kind::Secondary, Some(Message::PickKey))].height(66),
                 ]
                 .spacing(10),
-                faint("Solo se guarda la ruta, no el contenido del archivo. La frase de la clave se pide al montar.", 13),
+                faint(p, "Solo se guarda la ruta, no el contenido del archivo. La frase de la clave se pide al montar.", 13),
             ]
             .spacing(8)
             .into()
         }
     };
-    column![text("Autenticación").size(14).font(SEMI), methods, detail]
+    column![spaced(p, "Autenticación"), methods, detail]
         .spacing(10)
         .into()
 }

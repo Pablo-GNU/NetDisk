@@ -24,6 +24,7 @@ If `CARGO_TARGET_DIR` is set, the executable is in its `release` folder instead.
 | libclang | Needed at build time by WinFsp's bindings (`winfsp-sys`). Not needed to run. |
 | WinFsp DLL | Delay-loaded. At first mount NetDisk loads it by absolute path from the install directory in `HKLM\SOFTWARE\WOW6432Node\WinFsp` (`InstallDir`), or else from the system's Program Files (x86) `WinFsp` folder. The current directory and `PATH` are never searched. |
 | Settings | `%LOCALAPPDATA%\NetDisk\profiles.json` (disks) and `hosts.json` (pinned host keys). No passwords in either file. |
+| Theme | The header's **Claro / Oscuro** switch changes the look at once; the default is dark. The choice is remembered as `light` or `dark` in `%LOCALAPPDATA%\NetDisk\theme`, separate from the disks. It is only written when you switch (if that folder is unavailable the theme still changes but is not remembered), and NetDisk never writes it when it starts. |
 | Password: save | Stored in Windows Credential Manager; read only from the saved disk when mounting. |
 | Password: ask | Typed at each mount, kept only until authentication ends. |
 | Private key | Only the file path is saved; a passphrase, if any, is asked like a password. |

@@ -7,6 +7,7 @@ mod form;
 mod style;
 #[cfg(test)]
 mod tests;
+mod theme;
 mod tray;
 mod view;
 
@@ -18,12 +19,18 @@ use netdisk::remote::MountFn;
 pub fn run(store: Store, mount: MountFn) -> iced::Result {
     iced::application("NetDisk", App::update, App::view)
         .subscription(App::subscription)
-        .theme(|_| style::theme())
+        .theme(App::theme)
         .window(window::Settings {
             size: Size::new(1120.0, 720.0),
             min_size: Some(Size::new(860.0, 520.0)),
             exit_on_close_request: false,
+            icon: tray::window_icon(),
             ..Default::default()
         })
-        .run_with(move || App::new(store, mount).with_tray(tray::Tray::start()))
+        .run_with(move || {
+            let theme = theme::Preference::in_local_app_data(std::env::var_os("LOCALAPPDATA"));
+            App::new(store, mount)
+                .with_theme(theme)
+                .with_tray(tray::Tray::start())
+        })
 }

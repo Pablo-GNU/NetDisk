@@ -1,5 +1,6 @@
 use crate::app::*;
 use crate::form::*;
+use crate::theme::{self, Mode, Pal, Preference};
 use crate::tray::Action;
 use netdisk::profile::{Auth, Profile, Store};
 use netdisk::remote::{Mount, MountError, Teardown};
@@ -1601,4 +1602,223 @@ fn a_tray_failure_while_closing_keeps_the_earlier_shutdown_warning() {
         "{}",
         n.text
     );
+}
+
+// ---- Theme: preference, persistence, switching, contrast ----
+
+fn scratch() -> Dir {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "netdisk-theme-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    Dir(dir)
+}
+
+fn themed(pref: &Preference, profiles: &[String]) -> (App, Dir) {
+    let (a, d) = app(profiles);
+    (a.with_theme(pref.clone()), d)
+}
+
+#[test]
+fn the_default_theme_is_dark_and_reading_never_writes() {
+    let d = scratch();
+    let file = d.0.join("NetDisk").join("theme");
+    assert_eq!(Mode::default(), Mode::Dark);
+    assert_eq!(Preference::at(file.clone()).load(), Mode::Dark);
+    assert!(
+        !d.0.join("NetDisk").exists(),
+        "loading must not create anything"
+    );
+    let (a, _d) = themed(&Preference::at(file), &[]);
+    assert_eq!(a.mode, Mode::Dark);
+    assert!(!d.0.join("NetDisk").exists(), "launching must not write");
+}
+
+#[test]
+fn only_light_or_dark_is_accepted_from_the_file() {
+    let d = scratch();
+    let file = d.0.join("theme");
+    let pref = Preference::at(file.clone());
+    for (text, want) in [
+        ("light", Mode::Light),
+        ("light\r\n", Mode::Light),
+        ("dark", Mode::Dark),
+        (" dark ", Mode::Dark),
+        ("", Mode::Dark),
+        ("Light", Mode::Dark),
+        ("blue", Mode::Dark),
+        ("light and a very long tail that is not a theme", Mode::Dark),
+    ] {
+        fs::write(&file, text).unwrap();
+        assert_eq!(pref.load(), want, "{text:?}");
+    }
+    fs::write(&file, [0xff, 0xfe, 0x00]).unwrap();
+    assert_eq!(pref.load(), Mode::Dark);
+}
+
+#[test]
+fn the_choice_is_remembered_in_its_own_small_file() {
+    let d = scratch();
+    let base = d.0.join("Local");
+    let pref = Preference::in_local_app_data(Some(base.clone().into_os_string()));
+    pref.save(Mode::Light).unwrap();
+    let file = base.join("NetDisk").join("theme");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "light");
+    assert_eq!(pref.load(), Mode::Light);
+    pref.save(Mode::Dark).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "dark");
+    assert_eq!(pref.load(), Mode::Dark);
+    let names: Vec<_> = fs::read_dir(base.join("NetDisk")).unwrap().collect();
+    assert_eq!(names.len(), 1, "only the theme file is written");
+}
+
+#[test]
+fn switching_theme_updates_the_view_remembers_it_and_leaves_disks_alone() {
+    let d = scratch();
+    let pref = Preference::at(d.0.join("theme"));
+    let (mut a, store_dir) = themed(&pref, &[ask("Uno", 'P')]);
+    let disks = fs::read(store_dir.0.join("discos.json")).unwrap();
+    let _ = a.update(Message::SetTheme(Mode::Light));
+    assert_eq!(a.mode, Mode::Light);
+    assert!(a.notice.is_none());
+    assert_eq!(pref.load(), Mode::Light);
+    let _ = a.update(Message::SetTheme(Mode::Light));
+    assert_eq!(pref.load(), Mode::Light);
+    // A later launch starts with the remembered theme.
+    let (b, _d2) = themed(&pref, &[]);
+    assert_eq!(b.mode, Mode::Light);
+    let _ = a.update(Message::SetTheme(Mode::Dark));
+    assert_eq!((a.mode, pref.load()), (Mode::Dark, Mode::Dark));
+    assert_eq!(fs::read(store_dir.0.join("discos.json")).unwrap(), disks);
+    assert!(matches!(a.slots[0], Slot::Idle) && a.pending.is_none() && a.prompt.is_none());
+}
+
+#[test]
+fn an_unavailable_settings_folder_keeps_the_switch_and_explains_it() {
+    for pref in [
+        Preference::unavailable(),
+        Preference::in_local_app_data(None),
+        Preference::in_local_app_data(Some("relativa".into())),
+    ] {
+        let (mut a, _d) = themed(&pref, &[]);
+        let _ = a.update(Message::SetTheme(Mode::Light));
+        assert_eq!(a.mode, Mode::Light);
+        let n = a.notice.as_ref().expect("the user is told");
+        assert!(!n.error && n.text.contains("tema"), "{}", n.text);
+        assert_eq!(pref.load(), Mode::Dark);
+    }
+    // A file where the folder should be cannot be created.
+    let d = scratch();
+    fs::write(d.0.join("NetDisk"), "x").unwrap();
+    let pref = Preference::in_local_app_data(Some(d.0.clone().into_os_string()));
+    let (mut a, _d) = themed(&pref, &[]);
+    let _ = a.update(Message::SetTheme(Mode::Light));
+    assert_eq!(a.mode, Mode::Light);
+    assert!(
+        a.notice
+            .as_ref()
+            .is_some_and(|n| n.text.contains("No se pudo recordar el tema"))
+    );
+}
+
+#[test]
+fn a_failed_save_does_not_replace_shutdown_warnings() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P')]);
+    a = a.with_theme(Preference::unavailable());
+    quit(&mut a);
+    assert!(a.closing);
+    let before = a.notice.as_ref().map(|n| n.text.clone());
+    let _ = a.update(Message::SetTheme(Mode::Light));
+    assert_eq!(a.mode, Mode::Light);
+    assert_eq!(a.notice.as_ref().map(|n| n.text.clone()), before);
+}
+
+#[test]
+fn every_screen_builds_in_both_themes() {
+    for mode in [Mode::Light, Mode::Dark] {
+        let (mut a, _d) = themed(&Preference::unavailable(), &[ask("Uno", 'P')]);
+        let _ = a.update(Message::SetTheme(mode));
+        let _ = a.view();
+        let _ = a.update(Message::Toggle(0));
+        assert!(a.prompt.is_some());
+        let _ = a.view();
+        let _ = a.theme();
+        let (mut e, _d) = themed(&Preference::unavailable(), &[]);
+        let _ = e.update(Message::SetTheme(mode));
+        let _ = e.view();
+        let _ = e.update(Message::Create);
+        let _ = e.view();
+    }
+}
+
+fn luminance(c: iced::Color) -> f32 {
+    let f = |v: f32| {
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+}
+
+fn contrast(a: iced::Color, b: iced::Color) -> f32 {
+    let (x, y) = (luminance(a), luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+fn pairs(p: &Pal) -> Vec<(&'static str, iced::Color, iced::Color, f32)> {
+    vec![
+        ("ink/bg", p.ink, p.bg, 7.0),
+        ("ink/panel", p.ink, p.panel, 7.0),
+        ("ink/soft", p.ink, p.soft, 7.0),
+        ("ink/danger_bg", p.ink, p.danger_bg, 7.0),
+        ("sub/bg", p.sub, p.bg, 4.5),
+        ("sub/panel", p.sub, p.panel, 4.5),
+        ("sub/raised", p.sub, p.raised, 4.5),
+        ("on_primary/primary", p.on_primary, p.primary, 7.0),
+        ("on_primary/hover", p.on_primary, p.primary_hover, 4.5),
+        ("accent_text/soft", p.accent_text, p.soft, 4.5),
+        ("accent_text/panel", p.accent_text, p.panel, 4.5),
+        ("ok/ok_bg", p.ok, p.ok_bg, 4.5),
+        ("ok/panel", p.ok, p.panel, 4.5),
+        ("warn/warn_bg", p.warn, p.warn_bg, 4.5),
+        ("warn/panel", p.warn, p.panel, 4.5),
+        ("danger/danger_bg", p.danger, p.danger_bg, 4.5),
+        ("danger/panel", p.danger, p.panel, 4.5),
+        ("border/panel", p.border, p.panel, 3.0),
+        ("border/bg", p.border, p.bg, 3.0),
+        ("accent/panel", p.accent, p.panel, 3.0),
+        ("accent/bg", p.accent, p.bg, 3.0),
+    ]
+}
+
+#[test]
+fn both_palettes_keep_text_and_controls_readable() {
+    for (name, mode) in [("light", Mode::Light), ("dark", Mode::Dark)] {
+        for (pair, fg, bg, min) in pairs(&mode.palette()) {
+            let got = contrast(fg, bg);
+            assert!(got >= min, "{name} {pair}: {got:.2} < {min}");
+        }
+    }
+}
+
+#[test]
+fn the_themes_have_the_designed_identity() {
+    let (dark, light) = (theme::DARK, theme::LIGHT);
+    assert_eq!(dark.bg, iced::color!(0x111021));
+    assert_eq!(
+        (dark.primary, dark.ok),
+        (iced::color!(0xb4ff41), iced::color!(0xb4ff41))
+    );
+    assert!(luminance(dark.bg) < 0.02 && luminance(light.bg) > 0.8);
+    assert!(luminance(dark.ink) > 0.5 && luminance(light.ink) < 0.05);
+    let (a, _d) = app(&[]);
+    assert_eq!(a.theme().palette().background, dark.bg);
+    let (mut l, _d) = themed(&Preference::unavailable(), &[]);
+    let _ = l.update(Message::SetTheme(Mode::Light));
+    assert_eq!(l.theme().palette().background, light.bg);
 }

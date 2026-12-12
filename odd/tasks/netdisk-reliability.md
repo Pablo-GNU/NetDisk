@@ -15,8 +15,8 @@ S7. “bueno, sino metele el mismo tipo de licencia que winfsp y asi evitamos pr
 T1 S1 | worker (context) | done | protect writes and communicate unmount outcome | c561fba, fc3f7d7
 T2 S2 | worker (context, dependent) | done | detect loss and reconnect | 98f73cf, 62a05d9, 5ede62e
 T3 S3,S4 | workers (context, native tray + panel) | done | Windows notification area and unmount consent | 76350bc, d30ce14
-T4 S7 | worker (context) | in progress | GPLv3 and credits | pending
-T5 S5 | workers (context, parallel) | pending | visual identity and themes | pending
+T4 S7 | worker (context) | done | GPLv3 and credits | b1d83f0; GPL-3 verified bytewise, 4 packages via Cargo, medium under_budget (26 authored + 674 license lines)
+T5 S5 | workers (context, parallel) | in progress | visual identity and themes | pending
 T6 S6 | worker (context, dependent) | pending | temporary letter selection and editor filtering | pending
 
 ## Log

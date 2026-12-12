@@ -7,6 +7,9 @@
 //! that was shown, never data taken from a message, so a forged message cannot name an
 //! arbitrary drive.
 
+#[path = "icon.rs"]
+mod icon;
+
 use std::cell::{Cell, RefCell};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -214,29 +217,29 @@ fn resolve(s: &Snapshot, id: u32) -> Option<Action> {
     }
 }
 
-/// 32x32 icon planes (AND mask, BGRA XOR): a blue disc with a white "N".
-fn icon_planes() -> (Vec<u8>, Vec<u8>) {
-    let mut and = vec![0u8; 32 * 4];
-    let mut xor = vec![0u8; 32 * 32 * 4];
-    for y in 0..32usize {
-        for x in 0..32usize {
-            let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
-            if dx * dx + dy * dy > 15.5 * 15.5 {
-                and[y * 4 + x / 8] |= 0x80 >> (x % 8);
-                continue;
-            }
-            let diagonal = (9..=22).contains(&y) && (x as i32 - (9 + (y as i32 - 9))).abs() <= 1;
-            let letter = (9..=22).contains(&y)
-                && ((9..=11).contains(&x) || (20..=22).contains(&x) || diagonal);
-            let px: [u8; 4] = if letter {
-                [255, 255, 255, 255]
-            } else {
-                [0xEB, 0x63, 0x25, 255]
-            };
-            xor[(y * 32 + x) * 4..][..4].copy_from_slice(&px);
+const TRAY_ICON_SIZE: u32 = 32;
+
+/// Icon planes for `CreateIcon` (1bpp AND mask with 1 = transparent, BGRA XOR), from the
+/// shared brand renderer.
+fn icon_planes(size: u32) -> (Vec<u8>, Vec<u8>) {
+    let rgba = icon::rgba(size);
+    let stride = (size as usize).div_ceil(16) * 2;
+    let mut and = vec![0u8; stride * size as usize];
+    let mut xor = vec![0u8; rgba.len()];
+    for (i, p) in rgba.chunks_exact(4).enumerate() {
+        let (x, y) = (i % size as usize, i / size as usize);
+        if p[3] < 128 {
+            and[y * stride + x / 8] |= 0x80 >> (x % 8);
+        } else {
+            xor[i * 4..][..4].copy_from_slice(&[p[2], p[1], p[0], p[3]]);
         }
     }
     (and, xor)
+}
+
+/// The brand icon for the application window.
+pub(crate) fn window_icon() -> Option<iced::window::Icon> {
+    iced::window::icon::from_rgba(icon::rgba(64), 64, 64).ok()
 }
 
 // ---------------------------------------------------------------- window thread
@@ -290,9 +293,10 @@ fn fail(ctx: &Ctx, msg: &str) {
 
 fn run(mut ctx: Ctx, ready: mpsc::Sender<Result<isize, String>>) {
     let setup = (|| {
-        let (and, xor) = icon_planes();
-        // SAFETY: the planes have the sizes CreateIcon reads for a 32x32 1bpp/32bpp icon.
-        let icon = unsafe { CreateIcon(null_mut(), 32, 32, 1, 32, and.as_ptr(), xor.as_ptr()) };
+        let (and, xor) = icon_planes(TRAY_ICON_SIZE);
+        let side = TRAY_ICON_SIZE as i32;
+        // SAFETY: the planes have the sizes CreateIcon reads for a 1bpp/32bpp icon of this size.
+        let icon = unsafe { CreateIcon(null_mut(), side, side, 1, 32, and.as_ptr(), xor.as_ptr()) };
         if icon.is_null() {
             return Err("No se pudo crear el icono de la bandeja.".to_string());
         }
@@ -627,10 +631,17 @@ mod tests {
     }
 
     #[test]
-    fn icon_planes_have_expected_size_and_visible_pixels() {
-        let (and, xor) = icon_planes();
+    fn icon_planes_have_expected_size_and_transparent_corners() {
+        let (and, xor) = icon_planes(TRAY_ICON_SIZE);
         assert_eq!((and.len(), xor.len()), (128, 4096));
-        assert!(xor.chunks(4).any(|p| p == [255, 255, 255, 255]));
         assert_eq!(and[0] & 0x80, 0x80); // corner is transparent
+        assert_eq!(xor[..4], [0, 0, 0, 0]);
+        assert_eq!(and[16 * 4 + 1] & 0x80, 0); // body is opaque
+        assert!(xor.chunks(4).any(|p| p == [0x41, 0xFF, 0xB4, 255])); // lime, as BGRA
+    }
+
+    #[test]
+    fn window_icon_is_created() {
+        assert!(window_icon().is_some());
     }
 }
