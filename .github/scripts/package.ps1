@@ -9,6 +9,13 @@ function Get-VerifiedFile($Url, $Path, $Sha256) {
     }
 }
 
+$release = Join-Path $env:CARGO_TARGET_DIR 'release'
+# build.rs embeds this file in netdisk.exe. Cargo's OUT_DIR layout varies by
+# version; require a unique match rather than guessing between stale builds.
+$icons = @(Get-ChildItem -LiteralPath $release -Recurse -File -Filter 'netdisk.ico')
+if ($icons.Count -eq 0) { throw 'No generated NetDisk icon found.' }
+if ($icons.Count -gt 1) { throw "Multiple NetDisk icons under $release. Rebuild in a fresh CARGO_TARGET_DIR." }
+
 $msi = Join-Path $env:RUNNER_TEMP 'winfsp.msi'
 Get-VerifiedFile 'https://github.com/winfsp/winfsp/releases/download/v2.1/winfsp-2.1.25156.msi' `
     $msi '073a70e00f77423e34bed98b86e600def93393ba5822204fac57a29324db9f7a'
@@ -23,13 +30,8 @@ $process = Start-Process $setup -Wait -PassThru -ArgumentList @(
 if ($process.ExitCode -ne 0) { throw "Inno Setup failed: $($process.ExitCode)" }
 $iscc = Join-Path $dir 'ISCC.exe'
 
-$release = Join-Path $env:CARGO_TARGET_DIR 'release'
-# crates/desktop/build.rs generates the same icon that it embeds in the executable.
-$icon = Get-Item "$release\build\netdisk-desktop-*\out\netdisk.ico" |
-    Sort-Object LastWriteTime -Descending | Select-Object -First 1
-if (!$icon) { throw 'No generated NetDisk icon found.' }
 & $iscc "/DNetDiskVersion=$Version" "/DNetDiskExe=$release\netdisk.exe" `
-    "/DNetDiskIcon=$($icon.FullName)" "/DWinFspMsi=$msi" "/DOutputPath=$env:RUNNER_TEMP" installer\netdisk.iss
+    "/DNetDiskIcon=$($icons[0].FullName)" "/DWinFspMsi=$msi" "/DOutputPath=$env:RUNNER_TEMP" installer\netdisk.iss
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed: $LASTEXITCODE" }
 
 $name = "NetDisk-Setup-$Version.exe"
