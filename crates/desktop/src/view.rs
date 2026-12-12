@@ -1,6 +1,7 @@
 //! Layout of design/netdisk-ssh/03-panel.html: header, disk list and side editor.
 
 use crate::app::*;
+use crate::ellipsis::ellipsis;
 use crate::form::{Field, Form, Method};
 use crate::glyphs::{self, Symbol};
 use crate::language::say;
@@ -12,7 +13,7 @@ use iced::widget::{
     Column, Row, Space, button, checkbox, column, container, opaque, pick_list, row, scrollable,
     stack, text, text_input, tooltip,
 };
-use iced::{Color, Element, Fill, Font, Length, alignment::Vertical};
+use iced::{Color, Element, Fill, Font, Length, Size, alignment::Vertical};
 use netdisk::locale::Language;
 use netdisk::profile::{Auth, Profile};
 use std::fmt;
@@ -21,6 +22,19 @@ use std::fmt;
 pub(crate) mod licenses;
 
 type Ui<'a> = Element<'a, Message>;
+
+/// Width of the editor column; the disk list takes the rest.
+pub(crate) const EDITOR_WIDTH: f32 = 580.0;
+
+/// Id of the editor's container: the tests measure everything inside it.
+pub(crate) fn editor_id() -> container::Id {
+    container::Id::new("editor")
+}
+
+/// Smallest window the panel allows: the largest editor (see `layout_tests`) fits whole.
+pub(crate) const MIN_SIZE: Size = Size::new(1100.0, 680.0);
+/// Size of a new window.
+pub(crate) const DEFAULT_SIZE: Size = Size::new(1180.0, 700.0);
 
 const BOLD: Font = Font {
     weight: Weight::Bold,
@@ -68,9 +82,33 @@ fn button_for<'a>(
     msg: Option<Message>,
 ) -> iced::widget::Button<'a, Message> {
     button(text(label).size(14).font(SEMI).center())
-        .padding([10, 16])
+        .padding([9, 16])
         .style(style::action(p, kind))
         .on_press_maybe(msg)
+}
+
+/// A single-line label with the full text in a tooltip.
+fn clipped<'a>(p: Pal, full: String, line: crate::ellipsis::Ellipsis<iced::Renderer>) -> Ui<'a> {
+    tooltip(
+        line,
+        container(text(full).size(13).wrapping(text::Wrapping::WordOrGlyph))
+            .padding([5, 10])
+            .max_width(480)
+            .style(style::tip(p)),
+        Position::Bottom,
+    )
+    .gap(6)
+    .snap_within_viewport(true)
+    .into()
+}
+
+/// The page's frame: centred, at most 1120 wide, filling the height.
+fn frame(content: Ui<'_>) -> Ui<'_> {
+    container(container(content).max_width(1120).height(Fill))
+        .center_x(Fill)
+        .padding([10, 24])
+        .height(Fill)
+        .into()
 }
 
 fn address(p: &Profile) -> String {
@@ -249,7 +287,7 @@ impl App {
             .spacing(12)
             .align_y(Vertical::Center),
         )
-        .padding([12, 28])
+        .padding([8, 24])
         .width(Fill)
         .style(style::header(p))
         .into()
@@ -258,9 +296,67 @@ impl App {
     fn main(&self) -> Ui<'_> {
         let p = self.mode.palette();
         let l = self.lang;
-        let mut page = Column::new().spacing(16);
-        if !self.store.profiles().is_empty() {
-            page = page.push(
+        // The message about the last operation. It sits in the disk column, never above the
+        // editor, so however long it is it cannot take height from the form.
+        let notice = self.notice.as_ref().map(|n| {
+            container(
+                row![
+                    text(&n.text).size(14).width(Fill),
+                    button_for(
+                        p,
+                        l.pick("Close", "Cerrar"),
+                        Kind::Plain,
+                        Some(Message::Dismiss)
+                    ),
+                ]
+                .align_y(Vertical::Center),
+            )
+            .padding([6, 14])
+            .width(Fill)
+            .style(style::notice(p, n.error))
+        });
+        if self.store.profiles().is_empty() {
+            // Nothing configured: one large call to action, or the first editor.
+            if self.first_run() {
+                let tip = l.pick(
+                    "Create your first disk: mount a folder from an SSH server as a Windows drive",
+                    "Crea tu primer disco: monta una carpeta de un servidor SSH como unidad de Windows",
+                );
+                let create = icon_button(
+                    p,
+                    Symbol::Create,
+                    64.0,
+                    Kind::Primary,
+                    tip,
+                    Some(Message::Create),
+                );
+                return frame(
+                    Column::new()
+                        .spacing(16)
+                        .push_maybe(notice)
+                        .push(container(create).center(Fill))
+                        .into(),
+                );
+            }
+            // The editor is centred; a notice takes the free column beside it.
+            let left: Ui<'_> = match notice {
+                Some(n) => n.into(),
+                None => Space::with_width(Fill).into(),
+            };
+            let right = self.notice.is_none().then(|| Space::with_width(Fill));
+            return frame(
+                row![left, self.editor()]
+                    .push_maybe(right)
+                    .spacing(22)
+                    .height(Fill)
+                    .into(),
+            );
+        }
+        // The header and the editor stay put: only the list of disks scrolls.
+        let entries = (0..self.slots.len()).map(|i| self.entry(i, &self.store.profiles()[i]));
+        let list = Column::new()
+            .spacing(12)
+            .push(
                 row![
                     text(l.pick("My disks", "Mis discos")).size(28).font(BOLD),
                     Space::with_width(Fill),
@@ -274,72 +370,19 @@ impl App {
                     ),
                 ]
                 .align_y(Vertical::Center),
-            );
-        }
-        if let Some(n) = &self.notice {
-            page = page.push(
-                container(
-                    row![
-                        text(&n.text).size(14).width(Fill),
-                        button_for(
-                            p,
-                            l.pick("Close", "Cerrar"),
-                            Kind::Plain,
-                            Some(Message::Dismiss)
-                        ),
-                    ]
-                    .align_y(Vertical::Center),
-                )
-                .padding([6, 14])
-                .width(Fill)
-                .style(style::notice(p, n.error)),
-            );
-        }
-        if self.store.profiles().is_empty() {
-            // Nothing configured: one large call to action, or the first editor.
-            let first: Ui<'_> = if self.first_run() {
-                let tip = l.pick(
-                    "Create your first disk: mount a folder from an SSH server as a Windows drive",
-                    "Crea tu primer disco: monta una carpeta de un servidor SSH como unidad de Windows",
-                );
-                icon_button(
-                    p,
-                    Symbol::Create,
-                    64.0,
-                    Kind::Primary,
-                    tip,
-                    Some(Message::Create),
-                )
-            } else {
-                container(scrollable(self.editor()).height(Fill))
-                    .max_width(560)
-                    .into()
-            };
-            let page = page.push(container(first).center(Fill));
-            return container(container(page).max_width(1120))
-                .center_x(Fill)
-                .padding([20, 24])
-                .height(Fill)
-                .into();
-        }
-        // The header stays; the disks and the editor each scroll on their own.
-        let entries = (0..self.slots.len()).map(|i| self.entry(i, &self.store.profiles()[i]));
-        let body = row![
-            scrollable(Column::with_children(entries).spacing(10).padding([4, 2]))
-                .direction(scrollable::Direction::Vertical(
-                    scrollable::Scrollbar::new().spacing(8)
-                ))
-                .width(Length::FillPortion(10))
-                .height(Fill),
-            scrollable(self.editor())
-                .direction(scrollable::Direction::Vertical(
-                    scrollable::Scrollbar::new().spacing(8)
-                ))
-                .width(Length::FillPortion(11))
-                .height(Fill),
-        ]
-        .spacing(22)
-        .height(Fill);
+            )
+            .push_maybe(notice)
+            .push(
+                scrollable(Column::with_children(entries).spacing(10).padding([4, 2]))
+                    .direction(scrollable::Direction::Vertical(
+                        scrollable::Scrollbar::new().spacing(8),
+                    ))
+                    .width(Fill)
+                    .height(Fill),
+            )
+            .width(Fill)
+            .height(Fill);
+        let body = row![list, self.editor()].spacing(22).height(Fill);
         let mounted = self
             .slots
             .iter()
@@ -373,11 +416,7 @@ impl App {
         ]
         .spacing(8)
         .align_y(Vertical::Center);
-        container(container(page.push(body).push(status)).max_width(1120))
-            .center_x(Fill)
-            .padding([20, 24])
-            .height(Fill)
-            .into()
+        frame(column![body, status].spacing(10).height(Fill).into())
     }
 
     /// Nothing configured and no editor open: the screen is one create button.
@@ -485,16 +524,18 @@ impl App {
         // The letter really mapped, not the saved one, while a drive holds one.
         let letter = self.slots[i].claimed_letter().unwrap_or(p.letter);
         let drive = glyphs::drive(letter, mounted, self.mode == Mode::Dark);
+        // One line each, cut with "…" at the width the card really has; the tooltip has it all.
+        let full = identity(p);
         let info = column![
-            text(&p.name)
-                .size(17)
-                .font(SEMI)
-                .wrapping(text::Wrapping::WordOrGlyph),
-            text(identity(p))
-                .size(13)
-                .font(Font::MONOSPACE)
-                .color(pal.accent_text)
-                .wrapping(text::Wrapping::WordOrGlyph),
+            clipped(pal, p.name.clone(), ellipsis(&p.name).size(17).font(SEMI)),
+            clipped(
+                pal,
+                full.clone(),
+                ellipsis(&full)
+                    .size(13)
+                    .font(Font::MONOSPACE)
+                    .color(pal.accent_text)
+            ),
         ]
         .spacing(4)
         .width(Fill);
@@ -628,8 +669,9 @@ impl App {
                 )
             };
             return container(faint(p, hint, 14))
+                .id(editor_id())
                 .padding(28)
-                .width(Fill)
+                .width(EDITOR_WIDTH)
                 .style(style::surface(p));
         };
         let fresh = index.is_none();
@@ -638,20 +680,16 @@ impl App {
         } else {
             l.pick("Save changes", "Guardar cambios")
         };
-        let mut f = Column::new().spacing(12);
+        let mut f = Column::new().spacing(8);
         f = f.push(
             row![
-                column![
-                    spaced(p, l.pick("Settings", "Configuración")),
-                    text(if fresh {
-                        l.pick("Create disk", "Crear disco")
-                    } else {
-                        l.pick("Edit disk", "Editar disco")
-                    })
-                    .size(23)
-                    .font(SEMI),
-                ]
-                .spacing(2)
+                text(if fresh {
+                    l.pick("Create disk", "Crear disco")
+                } else {
+                    l.pick("Edit disk", "Editar disco")
+                })
+                .size(22)
+                .font(SEMI)
                 .width(Fill),
                 button_for(
                     p,
@@ -662,10 +700,20 @@ impl App {
             ]
             .align_y(Vertical::Center),
         );
-        if index.is_some_and(|i| matches!(self.slots[i], Slot::Mounted { .. })) {
+        // Mounted and the saved letter held by something else (the disk runs on a temporary
+        // letter): one short banner says both, so the form keeps its height.
+        let occupied = self.unavailable_preferred();
+        let mounted = index.is_some_and(|i| matches!(self.slots[i], Slot::Mounted { .. }));
+        let banner = match (mounted, occupied) {
+            (true, Some(letter)) => Some(say!(l, "Mounted; {letter}: is in use by Windows or another disk and stays preferred unless you pick another here. Changes apply after you unmount and mount it again.", "Montado; {letter}: está ocupada por Windows u otro disco y sigue como preferida salvo que elijas otra aquí. Los cambios se aplican al desmontar y volver a montar.")),
+            (true, None) => Some(l.pick("This disk is mounted. Changes apply after you unmount it and mount it again.", "Este disco está montado. Los cambios se aplicarán al desmontarlo y volver a montarlo.").to_owned()),
+            (false, Some(letter)) => Some(say!(l, "{letter}: is in use by Windows or another disk. It stays saved as the preferred letter unless you choose another one here.", "{letter}: está ocupada por Windows u otro disco. Sigue guardada como letra preferida salvo que elijas otra aquí.")),
+            (false, None) => None,
+        };
+        if let Some(banner) = banner {
             f = f.push(
-                container(text(l.pick("This disk is mounted. Changes apply after you unmount it and mount it again.", "Este disco está montado. Los cambios se aplicarán al desmontarlo y volver a montarlo.")).size(14))
-                    .padding([10, 12])
+                container(text(banner).size(13))
+                    .padding([6, 10])
                     .width(Fill)
                     .style(style::notice(p, false)),
             );
@@ -693,7 +741,7 @@ impl App {
                         l.pick("Drive", "Unidad"),
                         pick_list(letters, form.letter.map(Letter), |l| Message::Letter(l.0))
                             .width(Fill)
-                            .padding(10)
+                            .padding(8)
                             .style(style::pick(p))
                             .menu_style(style::menu(p))
                     )
@@ -736,18 +784,12 @@ impl App {
                 .spacing(14),
             )
             .push(auth_section(p, form, l));
-        if let Some(letter) = self.unavailable_preferred() {
-            f = f.push(
-                container(text(say!(l, "{letter}: is in use right now by Windows or another disk. It stays saved as the preferred letter and will not change when you edit other fields; choose another letter here if you want to change it.", "{letter}: está ocupada ahora por Windows u otro disco. Sigue guardada como letra preferida y no cambiará aunque edites otros campos; elige otra letra aquí si quieres cambiarla.")).size(14))
-                    .padding([8, 12])
-                    .width(Fill)
-                    .style(style::notice(p, false)),
-            );
-        }
+        // One line, so an unexpected long error cannot push the buttons away; the tooltip
+        // has all of it.
         if let Some(e) = error {
             f = f.push(
-                container(text(e).size(14))
-                    .padding([8, 12])
+                container(clipped(p, e.clone(), ellipsis(e).size(13)))
+                    .padding([6, 10])
                     .width(Fill)
                     .style(style::notice(p, true)),
             );
@@ -766,8 +808,9 @@ impl App {
             .spacing(10),
         );
         container(f)
-            .padding([22, 25])
-            .width(Fill)
+            .id(editor_id())
+            .padding([12, 16])
+            .width(EDITOR_WIDTH)
             .style(style::surface(p))
     }
 
@@ -964,7 +1007,7 @@ fn buttons<'a>(p: Pal, cancel: &'a str, ok: &'a str, no: Message, yes: Option<Me
 }
 
 fn labeled<'a>(p: Pal, label: &str, input: impl Into<Ui<'a>>) -> container::Container<'a, Message> {
-    container(column![spaced(p, label), input.into()].spacing(6))
+    container(column![spaced(p, label), input.into()].spacing(4))
 }
 
 fn input<'a>(
@@ -976,7 +1019,7 @@ fn input<'a>(
     text_input(hint, value)
         .on_input(move |s| Message::Text(field, s))
         .on_submit(Message::Submit)
-        .padding(10)
+        .padding(8)
         .style(style::input(p))
 }
 
@@ -1029,7 +1072,7 @@ fn auth_section(p: Pal, form: &Form, l: Language) -> Ui<'_> {
                             .secure(true)
                             .on_input(|s| Message::Password(Secret::new(s)))
                             .on_submit(Message::Submit)
-                            .padding(10)
+                            .padding(8)
                             .style(style::input(p)),
                     ))
                     .push(faint(p, hint, 13));
@@ -1053,8 +1096,8 @@ fn auth_section(p: Pal, form: &Form, l: Language) -> Ui<'_> {
                 .unwrap_or_default();
             column![
                 row![
-                    labeled(p, l.pick("Private key path", "Ruta de la clave privada"), text_input(l.pick("Select a file", "Selecciona un archivo"), &shown).padding(10).style(style::input(p))).width(Fill),
-                    column![Space::with_height(Fill), button_for(p, l.pick("Browse…", "Examinar…"), Kind::Secondary, Some(Message::PickKey))].height(66),
+                    labeled(p, l.pick("Private key path", "Ruta de la clave privada"), text_input(l.pick("Select a file", "Selecciona un archivo"), &shown).padding(8).style(style::input(p))).width(Fill),
+                    column![Space::with_height(Fill), button_for(p, l.pick("Browse…", "Examinar…"), Kind::Secondary, Some(Message::PickKey))].height(62),
                 ]
                 .spacing(10),
                 faint(p, l.pick("Only the path is saved, not the file's contents. The key passphrase is requested when mounting.", "Solo se guarda la ruta, no el contenido del archivo. La frase de la clave se pide al montar."), 13),
@@ -1064,10 +1107,14 @@ fn auth_section(p: Pal, form: &Form, l: Language) -> Ui<'_> {
         }
     };
     column![
-        spaced(p, l.pick("Authentication", "Autenticación")),
-        methods,
+        row![
+            spaced(p, l.pick("Authentication", "Autenticación")),
+            methods.width(Fill)
+        ]
+        .spacing(12)
+        .align_y(Vertical::Center),
         detail
     ]
-    .spacing(10)
+    .spacing(8)
     .into()
 }

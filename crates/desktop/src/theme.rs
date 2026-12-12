@@ -71,7 +71,6 @@ pub struct Pal {
     pub danger: Color,
     pub danger_bg: Color,
     pub backdrop: Color,
-    pub shadow: Color,
 }
 
 pub const DARK: Pal = Pal {
@@ -95,7 +94,6 @@ pub const DARK: Pal = Pal {
     danger: color!(0xff7a70),
     danger_bg: color!(0x401a22),
     backdrop: color!(0x05040e, 0.72),
-    shadow: color!(0x000000, 0.35),
 };
 
 pub const LIGHT: Pal = Pal {
@@ -119,7 +117,6 @@ pub const LIGHT: Pal = Pal {
     danger: color!(0xb3261e),
     danger_bg: color!(0xfde6e3),
     backdrop: color!(0x1c1b4b, 0.45),
-    shadow: color!(0x1c1b4b, 0.08),
 };
 
 /// Where the choice is kept; `None` when there is no usable settings folder.

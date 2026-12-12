@@ -4,7 +4,7 @@
 use crate::theme::{Mode, Pal};
 use iced::overlay::menu;
 use iced::widget::{button, checkbox, container, pick_list, text_input};
-use iced::{Background, Border, Color, Shadow, Theme, Vector, theme};
+use iced::{Background, Border, Color, Shadow, Theme, theme};
 
 pub fn theme(mode: Mode) -> Theme {
     let p = mode.palette();
@@ -36,14 +36,6 @@ fn faded(color: Color, alpha: f32) -> Color {
     Color { a: alpha, ..color }
 }
 
-fn shade(p: Pal) -> Shadow {
-    Shadow {
-        color: p.shadow,
-        offset: Vector::new(0.0, 2.0),
-        blur_radius: 8.0,
-    }
-}
-
 /// What a drive's state looks like: connected, idle, needs attention, or failed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tone {
@@ -67,7 +59,6 @@ pub fn surface(p: Pal) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(p.panel.into()),
         border: border(p.line, 10.0),
-        shadow: shade(p),
         ..Default::default()
     }
 }
@@ -112,7 +103,6 @@ pub fn entry(p: Pal, current: bool) -> impl Fn(&Theme) -> container::Style {
             width: if current { 2.0 } else { 1.0 },
             ..border(if current { p.accent } else { p.line }, 10.0)
         },
-        shadow: shade(p),
         ..Default::default()
     }
 }
@@ -144,7 +134,6 @@ pub fn tip(p: Pal) -> impl Fn(&Theme) -> container::Style {
         text_color: Some(p.ink),
         background: Some(p.panel.into()),
         border: border(p.accent, 6.0),
-        shadow: shade(p),
         ..Default::default()
     }
 }

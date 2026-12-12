@@ -3,9 +3,12 @@
 //! disk) releases the mounts and exits, staying open if one ends with a warning.
 
 mod app;
+mod ellipsis;
 mod form;
 mod glyphs;
 mod language;
+#[cfg(test)]
+mod layout_tests;
 mod style;
 #[cfg(test)]
 mod tests;
@@ -14,7 +17,7 @@ mod tray;
 mod view;
 
 use app::App;
-use iced::{Size, window};
+use iced::window;
 use netdisk::locale::{self, Language};
 use netdisk::profile::Store;
 use netdisk::remote::MountFn;
@@ -33,8 +36,8 @@ pub fn run(store: Store, mount: MountFn) -> iced::Result {
         .theme(App::theme)
         .style(App::appearance)
         .window(window::Settings {
-            size: Size::new(1120.0, 720.0),
-            min_size: Some(Size::new(860.0, 520.0)),
+            size: view::DEFAULT_SIZE,
+            min_size: Some(view::MIN_SIZE),
             exit_on_close_request: false,
             icon: tray::window_icon(),
             ..Default::default()
