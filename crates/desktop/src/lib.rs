@@ -1,5 +1,5 @@
 //! Desktop panel and profile editor (iced). `run` blocks until the window closes;
-//! mounts still active at that point are released when the app state drops.
+//! closing it releases active mounts first and stays open if one ends with a warning.
 
 mod app;
 mod form;
@@ -20,6 +20,7 @@ pub fn run(store: Store, mount: MountFn) -> iced::Result {
         .window(window::Settings {
             size: Size::new(1120.0, 720.0),
             min_size: Some(Size::new(860.0, 520.0)),
+            exit_on_close_request: false,
             ..Default::default()
         })
         .run_with(move || (App::new(store, mount), Task::none()))

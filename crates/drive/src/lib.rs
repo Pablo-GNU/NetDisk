@@ -2,8 +2,9 @@
 //!
 //! [`mount`] must run on a thread where the caller has already loaded WinFsp's
 //! DLL from a trusted location (this crate delay-loads it and never searches
-//! for it). Dropping the returned guard releases the drive letter, waits
-//! briefly for unflushed writes and stops the file system.
+//! for it). Unmounting releases the drive letter, waits briefly for unflushed
+//! writes, stops the file system and reports what it could not confirm
+//! ([`Teardown`]); merely dropping the returned guard does the same, silently.
 
 mod rules;
 mod security;
@@ -18,13 +19,13 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant, SystemTime};
 
 use netdisk::profile::Profile;
-use netdisk::remote::Remote;
+use netdisk::remote::{Remote, Teardown, Unmount};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use winfsp::host::{FileSystemHost, FineGuard, VolumeParams};
 
 use rules::{describe_failure, filetime, letter_free, status_of_hresult};
-use volume::Volume;
+use volume::{Ledger, Volume};
 
 const WINFSP_DLL: &str = if cfg!(target_arch = "aarch64") {
     "winfsp-a64.dll"
@@ -39,15 +40,53 @@ const DRAIN: Duration = Duration::from_secs(5);
 
 /// A mounted drive; dropping it unmounts. Not `Send`: keep it on the mounting thread.
 struct Drive {
-    host: FileSystemHost<Volume>,
-    pending: Arc<AtomicUsize>,
+    /// `None` once torn down, so the fallback in `Drop` never repeats it.
+    host: Option<FileSystemHost<Volume>>,
+    ledger: Arc<Ledger>,
+}
+
+impl Drive {
+    fn teardown(&mut self) -> Option<Teardown> {
+        let mut host = self.host.take()?;
+        // No new opens once the letter is gone.
+        host.unmount();
+        // Count the files left now: stopping closes them and would zero the counter.
+        let stuck = match drain(&self.ledger.pending, DRAIN) {
+            true => 0,
+            false => self.ledger.pending.load(SeqCst).max(1),
+        };
+        // Stopping may close files still open: those are counted before reporting.
+        drop(host);
+        Some(outcome(&self.ledger, stuck))
+    }
+}
+
+impl Unmount for Drive {
+    fn unmount(mut self) -> Teardown {
+        self.teardown().unwrap_or(Teardown::Released)
+    }
 }
 
 impl Drop for Drive {
     fn drop(&mut self) {
-        // No new opens once the letter is gone; the host stops after this body.
-        self.host.unmount();
-        drain(&self.pending, DRAIN);
+        let _ = self.teardown();
+    }
+}
+
+/// Released cleanly, or released with every reason written data is uncertain.
+/// `stuck` is how many files still had unflushed writes when the wait ran out (0 if it did not).
+fn outcome(ledger: &Ledger, stuck: usize) -> Teardown {
+    let mut reasons = ledger.warnings();
+    if stuck != 0 {
+        reasons.push(format!(
+            "{stuck} archivos seguían con escrituras sin confirmar tras esperar {} s",
+            DRAIN.as_secs()
+        ));
+    }
+    if reasons.is_empty() {
+        Teardown::Released
+    } else {
+        Teardown::Warning(reasons.join("; "))
     }
 }
 
@@ -94,19 +133,19 @@ fn volume_params() -> VolumeParams {
 
 /// Mounts `remote` as the drive letter of `profile`. An unavailable letter is an
 /// error: an existing drive is never replaced.
-pub fn mount(profile: &Profile, remote: Arc<dyn Remote>) -> Result<impl Sized + use<>, String> {
+pub fn mount(profile: &Profile, remote: Arc<dyn Remote>) -> Result<impl Unmount + use<>, String> {
     profile.validate()?;
     require_winfsp_loaded()?;
     let letter = profile.letter;
     // Advisory: the mount below is the authority and also refuses a busy letter.
     letter_free(unsafe { GetLogicalDrives() }, letter)?;
 
-    let pending = Arc::new(AtomicUsize::new(0));
+    let ledger = Arc::new(Ledger::default());
     let volume = Volume::new(
         remote,
         profile.name.clone(),
         security::user_only()?,
-        pending.clone(),
+        ledger.clone(),
     );
     let mut host: FileSystemHost<Volume, FineGuard> = FileSystemHost::new(volume_params(), volume)
         .map_err(|e| describe_failure(letter, status_of_hresult(e.code().0), true))?;
@@ -114,7 +153,10 @@ pub fn mount(profile: &Profile, remote: Arc<dyn Remote>) -> Result<impl Sized + 
         .map_err(|e| describe_failure(letter, status_of_hresult(e.code().0), false))?;
     host.start()
         .map_err(|e| describe_failure(letter, status_of_hresult(e.code().0), false))?;
-    Ok(Drive { host, pending })
+    Ok(Drive {
+        host: Some(host),
+        ledger,
+    })
 }
 
 #[cfg(test)]
@@ -134,5 +176,21 @@ mod tests {
         });
         assert!(drain(&pending, Duration::from_secs(5)));
         t.join().unwrap();
+    }
+
+    #[test]
+    fn outcome_keeps_warnings_after_pending_clears_and_reports_drain_timeout() {
+        let ledger = Ledger::default();
+        assert_eq!(outcome(&ledger, 0), Teardown::Released);
+        // The counter is already back to zero (files closed while stopping):
+        // the timeout still reports how many were stuck.
+        let Teardown::Warning(text) = outcome(&ledger, 2) else {
+            panic!("a drain timeout must warn");
+        };
+        assert!(
+            text.contains("2 archivos") && text.contains("5 s"),
+            "{text}"
+        );
+        assert!(!text.contains("0 archivos"), "{text}");
     }
 }

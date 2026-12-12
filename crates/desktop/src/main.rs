@@ -14,7 +14,7 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
 use netdisk::profile::{Auth, Profile, Store};
-use netdisk::remote::MountError;
+use netdisk::remote::{Mount, MountError, Teardown, Unmount};
 use zeroize::Zeroizing;
 
 const WINFSP_DLL: &str = if cfg!(target_arch = "aarch64") {
@@ -28,17 +28,19 @@ const WINFSP_DLL: &str = if cfg!(target_arch = "aarch64") {
 /// Keeps a value that cannot leave its thread alive until this guard drops.
 ///
 /// The value is created on a dedicated owner thread, which parks until the guard is
-/// dropped; dropping the guard stops that thread, drops the value there and joins.
-/// The guard holds only a channel and a join handle, so it is `Send` without `unsafe`.
+/// released; releasing the guard stops that thread, unmounts the value there, joins and
+/// returns how it ended. Dropping the guard does the same but discards the result.
+/// The guard holds only channels and a join handle, so it is `Send` without `unsafe`.
 struct Owned {
     stop: Option<mpsc::Sender<()>>,
+    ended: mpsc::Receiver<Teardown>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Owned {
     /// Runs `make` on a new thread. `Err` is returned when `make` fails, or via `lost`
     /// when the thread cannot start or panics; then no value exists.
-    fn start<G, E>(
+    fn start<G: Unmount, E>(
         make: impl FnOnce() -> Result<G, E> + Send + 'static,
         lost: fn(String) -> E,
     ) -> Result<Self, E>
@@ -47,6 +49,7 @@ impl Owned {
     {
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), E>>();
         let (stop, stop_rx) = mpsc::channel::<()>();
+        let (ended_tx, ended) = mpsc::channel::<Teardown>();
         let thread = thread::Builder::new()
             .name("netdisk-mount".into())
             .spawn(move || match make() {
@@ -55,7 +58,7 @@ impl Owned {
                         // Returns when the guard drops its sender.
                         let _ = stop_rx.recv();
                     }
-                    drop(value);
+                    let _ = ended_tx.send(value.unmount());
                 }
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));
@@ -64,12 +67,29 @@ impl Owned {
             .map_err(|e| lost(format!("No se pudo iniciar el montaje: {e}")))?;
         let guard = Self {
             stop: Some(stop),
+            ended,
             thread: Some(thread),
         };
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(guard),
             Ok(Err(e)) => Err(e),
             Err(_) => Err(lost("El montaje terminó de forma inesperada.".to_owned())),
+        }
+    }
+}
+
+impl Mount for Owned {
+    fn release(mut self: Box<Self>) -> Teardown {
+        self.stop.take();
+        // Disconnected without a result: the owner thread died before finishing.
+        let ended = self.ended.recv();
+        let joined = self.thread.take().is_some_and(|t| t.join().is_ok());
+        match ended {
+            Ok(result) if joined => result,
+            _ => Teardown::Unconfirmed(
+                "el hilo del montaje terminó de forma inesperada; la unidad puede seguir presente"
+                    .into(),
+            ),
         }
     }
 }
@@ -202,7 +222,7 @@ fn mount(
     profile: Profile,
     asked: Option<Zeroizing<String>>,
     accepted: Option<String>,
-) -> Result<Box<dyn Send>, MountError> {
+) -> Result<Box<dyn Mount>, MountError> {
     load_winfsp().map_err(MountError::Failed)?;
     let hosts = state_dir().map_err(MountError::Failed)?.join("hosts.json");
     // A saved password comes only from the profile; the UI never carries it.
@@ -276,12 +296,18 @@ mod tests {
         }
     }
 
+    impl Unmount for Probe {
+        fn unmount(self) -> Teardown {
+            Teardown::Warning("1 archivos sin confirmar".into())
+        }
+    }
+
     fn is_send<T: Send>() {}
 
     #[test]
     fn guard_is_send() {
         is_send::<Owned>();
-        is_send::<Box<dyn Send>>();
+        is_send::<Box<dyn Mount>>();
     }
 
     #[test]
@@ -309,8 +335,40 @@ mod tests {
     }
 
     #[test]
+    fn release_returns_the_real_teardown_result_and_unconfirmed_when_the_owner_dies() {
+        let (dropped_on, done) = (
+            Arc::new(std::sync::Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let probe = |d, f| Probe {
+            _not_send: Rc::new(Cell::new(0)),
+            dropped_on: d,
+            done: f,
+        };
+        let (d, f) = (dropped_on.clone(), done.clone());
+        let guard =
+            Owned::start(move || Ok::<_, MountError>(probe(d, f)), MountError::Failed).unwrap();
+        assert_eq!(
+            Box::new(guard).release(),
+            Teardown::Warning("1 archivos sin confirmar".into())
+        );
+        assert!(done.load(SeqCst));
+
+        struct Panics;
+        impl Unmount for Panics {
+            fn unmount(self) -> Teardown {
+                panic!("boom")
+            }
+        }
+        let guard = Owned::start(|| Ok::<_, MountError>(Panics), MountError::Failed).unwrap();
+        assert!(
+            matches!(Box::new(guard).release(), Teardown::Unconfirmed(t) if t.contains("inesperada"))
+        );
+    }
+
+    #[test]
     fn startup_failure_is_reported_and_nothing_is_kept() {
-        let result = Owned::start::<(), _>(
+        let result = Owned::start::<Probe, _>(
             || Err(MountError::Trust("SHA256:abc".into())),
             MountError::Failed,
         );
@@ -319,7 +377,7 @@ mod tests {
 
     #[test]
     fn startup_panic_becomes_an_error() {
-        let result = Owned::start::<(), _>(|| panic!("boom"), MountError::Failed);
+        let result = Owned::start::<Probe, _>(|| panic!("boom"), MountError::Failed);
         assert!(matches!(result, Err(MountError::Failed(t)) if t.contains("inesperada")));
     }
 
@@ -732,8 +790,8 @@ mod live {
             *memory.lock().unwrap() == replacement
         });
 
-        // Unmount: the letter is released.
-        drop(guard);
+        // Unmount: the letter is released and every write is confirmed.
+        assert_eq!(Box::new(guard).release(), Teardown::Released);
         eventually("la letra se libera", || unsafe {
             GetLogicalDrives() & (1 << (letter as u8 - b'A')) == 0
         });

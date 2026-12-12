@@ -1,7 +1,7 @@
 use crate::app::*;
 use crate::form::*;
 use netdisk::profile::{Auth, Profile, Store};
-use netdisk::remote::MountError;
+use netdisk::remote::{Mount, MountError, Teardown};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,7 +20,7 @@ fn never(
     _: Profile,
     _: Option<Zeroizing<String>>,
     _: Option<String>,
-) -> Result<Box<dyn Send>, MountError> {
+) -> Result<Box<dyn Mount>, MountError> {
     Err(MountError::Failed("no debe ejecutarse".into()))
 }
 
@@ -72,8 +72,19 @@ fn fill(app: &mut App, name: &str, letter: char) {
     let _ = app.update(Message::Letter(letter));
 }
 
+/// A mount that ends the way the test says.
+struct Ends(Teardown);
+impl Mount for Ends {
+    fn release(self: Box<Self>) -> Teardown {
+        self.0
+    }
+}
+
 fn mounted(index: usize) -> Message {
-    Message::Finished(index, Outcome::Mounted(Guard::new(Box::new(()))))
+    Message::Finished(
+        index,
+        Outcome::Mounted(Guard::new(Box::new(Ends(Teardown::Released)))),
+    )
 }
 
 fn pending_mount(app: &App) -> (&Profile, Option<&str>, Option<&str>) {
@@ -218,7 +229,7 @@ fn editing_mounted_disk_keeps_active_mapping_and_flags_pending_changes() {
     assert_eq!(a.store.profiles()[0].host, "otro.local");
     match &a.slots[0] {
         Slot::Mounted { profile, .. } => assert_eq!(profile.host, "10.0.0.1"),
-        Slot::Idle => panic!("must stay mounted"),
+        Slot::Idle | Slot::Unconfirmed { .. } => panic!("must stay mounted"),
     }
     assert!(a.has_pending_changes(0));
     assert!(a.notice.as_ref().unwrap().text.contains("sigue montado"));
@@ -261,7 +272,7 @@ fn letter_stays_reserved_while_mounting_after_edit_and_until_unmount_completes()
         !a.free_letters(None).contains(&'P'),
         "reserved while unmounting"
     );
-    let _ = a.update(Message::Unmounted(0, true));
+    let _ = a.update(Message::Unmounted(0, Teardown::Released));
     assert!(a.free_letters(None).contains(&'P'), "free after unmount");
 }
 
@@ -338,7 +349,7 @@ fn unmount_takes_guard_then_returns_idle() {
     let _ = a.update(Message::Toggle(0));
     assert!(matches!(a.pending.as_ref().unwrap().op, Op::Unmount));
     assert!(matches!(&a.slots[0], Slot::Mounted { guard: None, .. }));
-    let _ = a.update(Message::Unmounted(0, true));
+    let _ = a.update(Message::Unmounted(0, Teardown::Released));
     assert!(a.pending.is_none() && matches!(a.slots[0], Slot::Idle));
 }
 
@@ -419,7 +430,7 @@ fn recording(
     _: Profile,
     _: Option<Zeroizing<String>>,
     fp: Option<String>,
-) -> Result<Box<dyn Send>, MountError> {
+) -> Result<Box<dyn Mount>, MountError> {
     *MOUNT_THREAD.lock().unwrap() = Some(thread::current().id());
     Err(MountError::Trust(fp.unwrap_or_else(|| "SHA256:z".into())))
 }
@@ -434,6 +445,11 @@ fn mount_runs_on_a_dedicated_thread() {
 
 struct Probe(thread::ThreadId);
 static DROPPED_OFF_THREAD: AtomicBool = AtomicBool::new(false);
+impl Mount for Probe {
+    fn release(self: Box<Self>) -> Teardown {
+        Teardown::Released
+    }
+}
 impl Drop for Probe {
     fn drop(&mut self) {
         DROPPED_OFF_THREAD.store(thread::current().id() != self.0, Ordering::SeqCst);
@@ -442,6 +458,175 @@ impl Drop for Probe {
 
 #[test]
 fn guard_drop_happens_off_the_caller_thread() {
-    assert!(block_on(release(Box::new(Probe(thread::current().id())))));
+    assert_eq!(
+        block_on(release(Box::new(Probe(thread::current().id())))),
+        Teardown::Released
+    );
     assert!(DROPPED_OFF_THREAD.load(Ordering::SeqCst));
+}
+
+fn mounted_app(profiles: &[String]) -> (App, Dir) {
+    let (mut a, d) = app(profiles);
+    for i in 0..profiles.len() {
+        let _ = a.update(Message::Toggle(i));
+        let _ = a.update(mounted(i));
+    }
+    (a, d)
+}
+
+#[test]
+fn unmount_warns_in_spanish_when_writes_are_uncertain_even_though_the_drive_is_gone() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P')]);
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(Message::Unmounted(
+        0,
+        Teardown::Warning("1 escrituras fallidas".into()),
+    ));
+    assert!(a.pending.is_none() && matches!(a.slots[0], Slot::Idle));
+    let n = a.notice.as_ref().unwrap();
+    assert!(n.error);
+    assert!(
+        n.text.contains("Desmontado, pero no se puede garantizar"),
+        "{}",
+        n.text
+    );
+    assert!(n.text.contains("1 escrituras fallidas"));
+}
+
+#[test]
+fn unconfirmed_release_is_an_error_that_is_not_called_success() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P')]);
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(Message::Unmounted(0, Teardown::Unconfirmed("hilo".into())));
+    let n = a.notice.as_ref().unwrap();
+    assert!(n.error && n.text.contains("No se pudo confirmar") && !n.text.contains("Desmontado"));
+    assert!(matches!(a.slots[0], Slot::Unconfirmed { .. }));
+}
+
+#[test]
+fn clean_unmount_is_plain_success() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P')]);
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(Message::Unmounted(0, Teardown::Released));
+    let n = a.notice.as_ref().unwrap();
+    assert!(!n.error && n.text.ends_with("Desmontado"));
+}
+
+#[test]
+fn closing_the_window_releases_every_guard_off_the_ui_thread_and_waits_for_results() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P'), saved("B", 'Q')]);
+    let _ = a.update(Message::CloseRequest);
+    assert!(
+        a.slots
+            .iter()
+            .all(|s| matches!(s, Slot::Mounted { guard: None, .. })),
+        "guards left the UI state"
+    );
+    // One result in: the other is still pending, so nothing is decided yet.
+    let _ = a.update(Message::Unmounted(0, Teardown::Warning("x".into())));
+    let _ = a.update(Message::Unmounted(1, Teardown::Unconfirmed("y".into())));
+    let n = a.notice.as_ref().unwrap();
+    assert!(
+        n.error && n.text.contains("(x)") && n.text.contains("(y)"),
+        "{}",
+        n.text
+    );
+    assert!(matches!(a.slots[0], Slot::Idle) && matches!(a.slots[1], Slot::Unconfirmed { .. }));
+}
+
+#[test]
+fn closing_while_a_mount_is_in_flight_releases_it_when_it_arrives() {
+    let (mut a, _d) = app(&[saved("A", 'P')]);
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(Message::CloseRequest);
+    assert!(a.pending.is_some());
+    let _ = a.update(mounted(0));
+    assert!(
+        matches!(&a.slots[0], Slot::Mounted { guard: None, .. }),
+        "released, not kept"
+    );
+}
+
+#[test]
+fn unconfirmed_release_keeps_the_letter_reserved_and_never_remounts_blindly() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P')]);
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(Message::Unmounted(0, Teardown::Unconfirmed("hilo".into())));
+    let _ = a.update(Message::Edit(0));
+    let _ = a.update(Message::Letter('Q'));
+    let _ = a.update(Message::Submit);
+    assert!(
+        !a.free_letters(None).contains(&'P'),
+        "mapping may still exist"
+    );
+    let _ = a.update(Message::Toggle(0));
+    assert!(
+        a.pending.is_none() && a.prompt.is_none(),
+        "no blind mount or unmount"
+    );
+}
+
+#[test]
+fn unconfirmed_release_marks_the_slot_visibly() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P')]);
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(Message::Unmounted(0, Teardown::Unconfirmed("hilo".into())));
+    assert!(matches!(a.slots[0], Slot::Unconfirmed { .. }));
+}
+
+#[test]
+fn other_operations_cannot_erase_shutdown_warnings_while_closing() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P'), saved("B", 'Q')]);
+    let _ = a.update(Message::CloseRequest);
+    let _ = a.update(Message::Unmounted(0, Teardown::Warning("w".into())));
+    for m in [
+        Message::Dismiss,
+        Message::Create,
+        Message::Edit(0),
+        Message::Submit,
+        Message::Toggle(1),
+    ] {
+        let _ = a.update(m);
+        assert!(
+            a.notice
+                .as_ref()
+                .is_some_and(|n| n.error && n.text.contains("(w)"))
+        );
+    }
+}
+
+#[test]
+fn a_pending_mount_that_fails_or_asks_trust_while_closing_keeps_its_warning() {
+    for outcome in [
+        Outcome::Failed("boom".into()),
+        Outcome::Trust("SHA256:z".into()),
+    ] {
+        let (mut a, _d) = app(&[saved("A", 'P'), saved("B", 'Q')]);
+        let _ = a.update(Message::Toggle(0));
+        let _ = a.update(mounted(0));
+        let _ = a.update(Message::Toggle(1));
+        let _ = a.update(Message::CloseRequest);
+        let _ = a.update(Message::Finished(1, outcome));
+        assert!(a.prompt.is_none());
+        let _ = a.update(Message::Unmounted(0, Teardown::Warning("w".into())));
+        let text = &a.notice.as_ref().unwrap().text;
+        assert!(
+            text.contains("(w)") && (text.contains("boom") || text.contains("huella")),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_stale_mount_cleanup_never_touches_an_active_slot() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P')]);
+    let _ = a.update(Message::Orphan(Teardown::Warning("w".into())));
+    assert!(matches!(&a.slots[0], Slot::Mounted { guard: Some(_), .. }));
+    assert!(
+        a.notice
+            .as_ref()
+            .is_some_and(|n| n.error && n.text.contains("(w)"))
+    );
+    let _ = a.update(Message::Orphan(Teardown::Released));
+    assert!(matches!(&a.slots[0], Slot::Mounted { guard: Some(_), .. }));
 }

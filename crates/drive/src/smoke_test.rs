@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use netdisk::profile::{Auth, Profile};
+use netdisk::remote::{Teardown, Unmount};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -135,7 +136,7 @@ fn real_mount_lists_reads_writes_and_unmounts() {
     fs::remove_dir(&dir).unwrap();
     assert!(!remote.exists(&format!("/{unique}")));
 
-    drop(drive);
+    assert_eq!(drive.unmount(), Teardown::Released);
     let deadline = Instant::now() + Duration::from_secs(10);
     while busy_letters() & bit != 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));

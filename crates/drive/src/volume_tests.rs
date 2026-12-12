@@ -2,13 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use netdisk::remote::*;
 
 use crate::rules::*;
-use crate::volume::{Node, Volume};
+use crate::volume::{Ledger, Node, Volume};
 
 const DIRECTORY_FILE: u32 = 0x1;
 const NON_DIRECTORY_FILE: u32 = 0x40;
@@ -20,6 +20,11 @@ struct State {
     files: BTreeMap<String, Vec<u8>>,
     dirs: BTreeSet<String>,
     space: Option<Space>,
+    /// Pause after each length lookup, so unprotected appends overlap.
+    len_delay: std::time::Duration,
+    fail_writes: bool,
+    fail_flush: bool,
+    fail_remove: bool,
 }
 #[derive(Default, Clone)]
 pub(crate) struct Fake(Arc<Mutex<State>>);
@@ -74,6 +79,9 @@ impl Handle for FakeHandle {
     }
     fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<usize> {
         let mut s = self.0.0.lock().unwrap();
+        if s.fail_writes {
+            return Err(ErrorKind::StorageFull.into());
+        }
         let file = s.files.get_mut(&self.1).ok_or_else(not_found)?;
         let n = data.len().min(4);
         let end = offset as usize + n;
@@ -84,7 +92,11 @@ impl Handle for FakeHandle {
         Ok(n)
     }
     fn len(&self) -> io::Result<u64> {
-        Ok(self.0.bytes(&self.1).len() as u64)
+        let len = self.0.bytes(&self.1).len() as u64;
+        // Read the delay first: the storage lock must not be held while sleeping.
+        let delay = self.0.0.lock().unwrap().len_delay;
+        std::thread::sleep(delay);
+        Ok(len)
     }
     fn truncate(&self, len: u64) -> io::Result<()> {
         self.0
@@ -98,6 +110,9 @@ impl Handle for FakeHandle {
         Ok(())
     }
     fn flush(&self) -> io::Result<()> {
+        if self.0.0.lock().unwrap().fail_flush {
+            return Err(ErrorKind::BrokenPipe.into());
+        }
         Ok(())
     }
 }
@@ -177,6 +192,9 @@ impl Remote for Fake {
         Ok(())
     }
     fn remove_file(&self, path: &str) -> io::Result<()> {
+        if self.0.lock().unwrap().fail_remove {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         self.0
             .lock()
             .unwrap()
@@ -212,9 +230,9 @@ impl Remote for Fake {
     }
 }
 
-fn setup() -> (Fake, Volume, Arc<AtomicUsize>) {
+fn setup() -> (Fake, Volume, Arc<Ledger>) {
     let fake = Fake::default();
-    let pending = Arc::new(AtomicUsize::new(0));
+    let pending = Arc::new(Ledger::default());
     let volume = Volume::new(
         Arc::new(fake.clone()),
         "Proyectos".into(),
@@ -439,15 +457,15 @@ fn unflushed_writes_are_counted_until_flushed_or_closed() {
     let (a, _) = vol.create_new("/a", 0).unwrap();
     vol.write_node(&a, b"1", 0, false, false).unwrap();
     vol.write_node(&a, b"2", 1, false, false).unwrap();
-    assert_eq!(pending.load(Ordering::SeqCst), 1);
+    assert_eq!(pending.pending.load(Ordering::SeqCst), 1);
     vol.flush_node(&a).unwrap();
-    assert_eq!(pending.load(Ordering::SeqCst), 0);
+    assert_eq!(pending.pending.load(Ordering::SeqCst), 0);
     vol.write_node(&a, b"3", 2, false, false).unwrap();
     vol.finish(&a, false, None);
-    assert_eq!(pending.load(Ordering::SeqCst), 0);
+    assert_eq!(pending.pending.load(Ordering::SeqCst), 0);
     vol.write_node(&a, b"4", 3, false, false).unwrap();
     drop::<Node>(a);
-    assert_eq!(pending.load(Ordering::SeqCst), 0);
+    assert_eq!(pending.pending.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -523,4 +541,120 @@ fn cleanup_deletes_the_name_windows_supplies_not_a_stale_path() {
     let bad = U16CString::from_str("\\a\\..\\a").unwrap();
     vol.cleanup(&c, Some(bad.as_ucstr()), 1);
     assert_eq!(fake.bytes("/a"), b"replacement");
+}
+
+#[test]
+fn concurrent_appends_never_overwrite_each_other_nor_serialize_other_writes() {
+    let (fake, vol, _) = setup();
+    fake.put("/log", b"");
+    fake.0.lock().unwrap().len_delay = std::time::Duration::from_millis(20);
+    let vol = Arc::new(vol);
+    let nodes: Vec<_> = (0..4)
+        .map(|_| vol.open_existing("/log", 0, WRITE).unwrap().0)
+        .collect();
+    std::thread::scope(|scope| {
+        for (i, node) in nodes.iter().enumerate() {
+            let vol = &vol;
+            scope.spawn(move || {
+                for _ in 0..3 {
+                    vol.write_node(node, &[b'a' + i as u8; 4], 0, true, false)
+                        .unwrap();
+                }
+            });
+        }
+    });
+    let bytes = fake.bytes("/log");
+    assert_eq!(
+        bytes.len(),
+        48,
+        "every append must land after the previous one"
+    );
+    for chunk in bytes.chunks(4) {
+        assert!(
+            chunk.iter().all(|b| *b == chunk[0]),
+            "interleaved: {bytes:?}"
+        );
+    }
+    for writer in 0..4u8 {
+        let count = bytes.iter().filter(|b| **b == b'a' + writer).count();
+        assert_eq!(count, 12, "writer {writer} lost data: {bytes:?}");
+    }
+
+    // A positioned write is not held back by another positioned write.
+    let (a, _) = vol.open_existing("/log", 0, WRITE).unwrap();
+    let guard = vol.length.read().unwrap();
+    vol.write_node(&a, b"zz", 0, false, false).unwrap();
+    drop(guard);
+}
+
+#[test]
+fn appends_use_the_whole_64_bit_length() {
+    let (fake, vol, _) = setup();
+    fake.put("/a", b"abc");
+    let (a, _) = vol.open_existing("/a", 0, WRITE).unwrap();
+    let (n, info) = vol.write_node(&a, b"de", 0, true, false).unwrap();
+    assert_eq!((n, info.file_size), (2, 5));
+    assert_eq!(fake.bytes("/a"), b"abcde");
+}
+
+#[test]
+fn failed_writes_flushes_and_cleanups_stay_in_the_warnings_after_pending_clears() {
+    let (fake, vol, ledger) = setup();
+    assert!(ledger.warnings().is_empty());
+    let (a, _) = vol.create_new("/a", 0).unwrap();
+    fake.0.lock().unwrap().fail_writes = true;
+    assert_eq!(
+        vol.write_node(&a, b"x", 0, false, false).map(|_| ()),
+        Err(STATUS_DISK_FULL)
+    );
+    fake.0.lock().unwrap().fail_writes = false;
+    assert_eq!(
+        ledger.pending.load(Ordering::SeqCst),
+        1,
+        "may be partly on the server"
+    );
+    vol.flush_node(&a).unwrap();
+    assert_eq!(ledger.pending.load(Ordering::SeqCst), 0);
+    assert_eq!(ledger.warnings().len(), 1, "the failed write is remembered");
+
+    vol.write_node(&a, b"y", 0, false, false).unwrap();
+    fake.0.lock().unwrap().fail_flush = true;
+    assert!(vol.flush_node(&a).is_err());
+    vol.finish(&a, false, None);
+    assert_eq!(ledger.pending.load(Ordering::SeqCst), 0);
+    assert_eq!(ledger.warnings().len(), 3, "flush and cleanup both failed");
+
+    fake.0.lock().unwrap().fail_remove = true;
+    let (b, _) = vol.open_existing("/a", 0, 0x10000).unwrap();
+    vol.finish(&b, true, Some("/a"));
+    assert_eq!(ledger.warnings().len(), 3, "same kind of warning, counted");
+    assert!(ledger.warnings()[2].starts_with("2 "));
+}
+
+#[test]
+fn a_file_dropped_while_dirty_is_reported_but_a_flushed_one_is_not() {
+    let (_, vol, ledger) = setup();
+    let (a, _) = vol.create_new("/a", 0).unwrap();
+    vol.write_node(&a, b"1", 0, false, false).unwrap();
+    vol.flush_node(&a).unwrap();
+    drop(a);
+    assert!(ledger.warnings().is_empty());
+    let (b, _) = vol.create_new("/b", 0).unwrap();
+    vol.write_node(&b, b"1", 0, false, false).unwrap();
+    drop(b);
+    assert_eq!(ledger.pending.load(Ordering::SeqCst), 0);
+    assert_eq!(ledger.warnings().len(), 1);
+}
+
+#[test]
+fn an_explicit_flush_failure_is_remembered_after_a_later_flush_succeeds() {
+    let (fake, vol, ledger) = setup();
+    let (a, _) = vol.create_new("/a", 0).unwrap();
+    vol.write_node(&a, b"1", 0, false, false).unwrap();
+    fake.0.lock().unwrap().fail_flush = true;
+    assert!(vol.flush_node(&a).is_err());
+    fake.0.lock().unwrap().fail_flush = false;
+    vol.flush_node(&a).unwrap();
+    assert_eq!(ledger.pending.load(Ordering::SeqCst), 0);
+    assert_eq!(ledger.warnings().len(), 1, "{:?}", ledger.warnings());
 }

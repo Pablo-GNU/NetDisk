@@ -7,7 +7,7 @@
 use std::ffi::c_void;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::SystemTime;
 
 use netdisk::remote::{Disposition, Handle, Metadata, OpenMode, Remote};
@@ -72,8 +72,49 @@ fn meta_info(m: &Metadata) -> FileInfo {
     )
 }
 
+/// Keeps whichever `length` guard a write took until it returns.
+enum Held<'a> {
+    Shared(#[allow(dead_code)] RwLockReadGuard<'a, ()>),
+    Exclusive(#[allow(dead_code)] RwLockWriteGuard<'a, ()>),
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What unmounting needs to know about writes. Warning counts only grow, so
+/// they survive `pending` returning to zero.
+#[derive(Default)]
+pub(crate) struct Ledger {
+    /// Open files with unflushed writes; the mount guard waits for zero before stopping.
+    pub(crate) pending: AtomicUsize,
+    failed_writes: AtomicUsize,
+    failed_flushes: AtomicUsize,
+    unconfirmed_drops: AtomicUsize,
+    cleanup_failures: AtomicUsize,
+}
+
+impl Ledger {
+    /// Spanish descriptions of everything that leaves written data uncertain.
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        let kinds = [
+            (&self.failed_writes, "escrituras fallidas o incompletas"),
+            (&self.failed_flushes, "vaciados de escritura fallidos"),
+            (
+                &self.unconfirmed_drops,
+                "archivos cerrados sin confirmar su escritura",
+            ),
+            (
+                &self.cleanup_failures,
+                "errores al guardar o borrar al cerrar archivos",
+            ),
+        ];
+        kinds
+            .iter()
+            .filter(|(count, _)| count.load(SeqCst) != 0)
+            .map(|(count, text)| format!("{} {text}", count.load(SeqCst)))
+            .collect()
+    }
 }
 
 /// An open file or directory.
@@ -87,7 +128,7 @@ pub(crate) struct Node {
     time: AtomicU64,
     /// Written through this handle and not yet flushed.
     dirty: AtomicBool,
-    pending: Arc<AtomicUsize>,
+    ledger: Arc<Ledger>,
     /// Created on first listing: WinFsp owns it, so tests never touch it.
     dir: OnceLock<DirBuffer>,
 }
@@ -98,7 +139,7 @@ impl Node {
         meta: &Metadata,
         handle: Option<Arc<dyn Handle>>,
         write: bool,
-        pending: &Arc<AtomicUsize>,
+        ledger: &Arc<Ledger>,
     ) -> Self {
         Node {
             path: Mutex::new(path.to_owned()),
@@ -108,7 +149,7 @@ impl Node {
             size: AtomicU64::new(meta.len),
             time: AtomicU64::new(filetime(meta.modified)),
             dirty: AtomicBool::new(false),
-            pending: pending.clone(),
+            ledger: ledger.clone(),
             dir: OnceLock::new(),
         }
     }
@@ -124,14 +165,14 @@ impl Node {
 
     fn mark_dirty(&self) {
         if !self.dirty.swap(true, SeqCst) {
-            self.pending.fetch_add(1, SeqCst);
+            self.ledger.pending.fetch_add(1, SeqCst);
         }
         self.time.store(filetime(Some(SystemTime::now())), SeqCst);
     }
 
     fn clear_dirty(&self) {
         if self.dirty.swap(false, SeqCst) {
-            self.pending.fetch_sub(1, SeqCst);
+            self.ledger.pending.fetch_sub(1, SeqCst);
         }
     }
 
@@ -152,6 +193,10 @@ impl Node {
 
 impl Drop for Node {
     fn drop(&mut self) {
+        // Still dirty here means nobody confirmed the flush.
+        if self.dirty.load(SeqCst) {
+            self.ledger.unconfirmed_drops.fetch_add(1, SeqCst);
+        }
         self.clear_dirty();
     }
 }
@@ -160,11 +205,11 @@ pub(crate) struct Volume {
     remote: Arc<dyn Remote>,
     label: String,
     security: Vec<u8>,
-    /// Open files with unflushed writes; the mount guard waits for zero before stopping.
-    pending: Arc<AtomicUsize>,
-    /// Constrained writes hold it shared while they rely on the length they
-    /// checked; truncations hold it exclusively.
-    length: RwLock<()>,
+    ledger: Arc<Ledger>,
+    /// Writes hold it shared (constrained ones rely on the length they
+    /// checked); appends and truncations hold it exclusively, so each reads
+    /// the length and changes the file as one step.
+    pub(crate) length: RwLock<()>,
 }
 
 impl Volume {
@@ -172,13 +217,13 @@ impl Volume {
         remote: Arc<dyn Remote>,
         label: String,
         security: Vec<u8>,
-        pending: Arc<AtomicUsize>,
+        ledger: Arc<Ledger>,
     ) -> Self {
         Volume {
             remote,
             label,
             security,
-            pending,
+            ledger,
             length: RwLock::new(()),
         }
     }
@@ -208,7 +253,7 @@ impl Volume {
             None
         };
         Ok((
-            Node::new(path, &meta, handle, write, &self.pending),
+            Node::new(path, &meta, handle, write, &self.ledger),
             meta_info(&meta),
         ))
     }
@@ -232,7 +277,7 @@ impl Volume {
             accessed: None,
         };
         Ok((
-            Node::new(path, &meta, handle, true, &self.pending),
+            Node::new(path, &meta, handle, true, &self.ledger),
             meta_info(&meta),
         ))
     }
@@ -268,25 +313,35 @@ impl Volume {
     ) -> Result<(u32, FileInfo), St> {
         let handle = node.writer()?;
         let (mut offset, mut data) = (offset, buf);
-        let mut shared = None;
+        let _held;
         if to_eof {
+            // Length lookup and write are one step against other writers.
+            let exclusive = self.length.write().unwrap_or_else(|e| e.into_inner());
             offset = handle.len().map_err(st)?;
-        } else if constrained {
-            // Never extend: clip at the real end, which another handle may have
-            // moved either way. The shared lock keeps truncations out until written.
-            shared = Some(self.length.read().unwrap_or_else(|e| e.into_inner()));
-            let known = handle.len().map_err(st)?;
-            node.size.store(known, SeqCst);
-            let room = known.saturating_sub(offset).min(buf.len() as u64);
-            data = &buf[..room as usize];
+            _held = Held::Exclusive(exclusive);
+        } else {
+            let shared = self.length.read().unwrap_or_else(|e| e.into_inner());
+            if constrained {
+                // Never extend: clip at the real end, which another handle may have
+                // moved either way. The lock keeps truncations out until written.
+                let known = handle.len().map_err(st)?;
+                node.size.store(known, SeqCst);
+                let room = known.saturating_sub(offset).min(buf.len() as u64);
+                data = &buf[..room as usize];
+            }
+            _held = Held::Shared(shared);
         }
         if data.is_empty() {
             return Ok((0, node.info()));
         }
-        write_full(handle.as_ref(), offset, data).map_err(st)?;
+        if let Err(e) = write_full(handle.as_ref(), offset, data) {
+            // Some bytes may have landed: the file needs a flush and the user a warning.
+            self.ledger.failed_writes.fetch_add(1, SeqCst);
+            node.mark_dirty();
+            return Err(st(e));
+        }
         node.mark_dirty();
         node.size.fetch_max(offset + data.len() as u64, SeqCst);
-        drop(shared);
         Ok((data.len() as u32, node.info()))
     }
 
@@ -324,7 +379,11 @@ impl Volume {
 
     pub(crate) fn flush_node(&self, node: &Node) -> Result<FileInfo, St> {
         if let (Some(handle), true) = (&node.handle, node.write) {
-            handle.flush().map_err(st)?;
+            if let Err(e) = handle.flush() {
+                // The file stays dirty, but the failure must outlive a later success.
+                self.ledger.failed_flushes.fetch_add(1, SeqCst);
+                return Err(st(e));
+            }
             node.clear_dirty();
         }
         Ok(node.info())
@@ -362,16 +421,21 @@ impl Volume {
     pub(crate) fn finish(&self, node: &Node, delete: bool, name: Option<&str>) {
         if delete {
             if let Some(path) = name {
-                let _ = if node.is_dir {
+                let removed = if node.is_dir {
                     self.remote.remove_dir(path)
                 } else {
                     self.remote.remove_file(path)
                 };
+                if removed.is_err() {
+                    self.ledger.cleanup_failures.fetch_add(1, SeqCst);
+                }
             }
             node.clear_dirty();
         } else if node.dirty.load(SeqCst) {
             if let Some(handle) = &node.handle {
-                let _ = handle.flush();
+                if handle.flush().is_err() {
+                    self.ledger.cleanup_failures.fetch_add(1, SeqCst);
+                }
             }
             node.clear_dirty();
         }

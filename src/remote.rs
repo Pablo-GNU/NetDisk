@@ -106,10 +106,32 @@ pub enum MountError {
     Failed(String),
 }
 
+/// How a mount ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Teardown {
+    /// The drive is gone and every write is confirmed.
+    Released,
+    /// The drive is gone, but the Spanish text names writes that may not have reached the server.
+    Warning(String),
+    /// The release could not be confirmed (the Spanish text says why); the drive may still be there.
+    Unconfirmed(String),
+}
+
+/// A mounted drive living on the thread that mounted it.
+pub trait Unmount {
+    fn unmount(self) -> Teardown;
+}
+
+/// A mounted drive that can travel between threads. `release` reports how it
+/// ended; dropping it instead still unmounts, but reports nothing.
+pub trait Mount: Send {
+    fn release(self: Box<Self>) -> Teardown;
+}
+
 /// Mounts a profile with an optional password and optional accepted host-key
 /// fingerprint. Dropping the returned guard unmounts.
 pub type MountFn = fn(
     Profile,
     Option<zeroize::Zeroizing<String>>,
     Option<String>,
-) -> Result<Box<dyn Send>, MountError>;
+) -> Result<Box<dyn Mount>, MountError>;

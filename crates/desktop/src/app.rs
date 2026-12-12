@@ -4,9 +4,9 @@
 use crate::form::{Field, Form, LETTERS, Method};
 use iced::futures::channel::oneshot;
 use iced::widget::text_input;
-use iced::{Subscription, Task, keyboard};
+use iced::{Subscription, Task, keyboard, window};
 use netdisk::profile::{Auth, Profile, Store};
-use netdisk::remote::{MountError, MountFn};
+use netdisk::remote::{Mount, MountError, MountFn, Teardown};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -34,14 +34,14 @@ impl fmt::Debug for Secret {
 
 /// Mount guard in transit through a (cloneable) message; `take` moves it out once.
 #[derive(Clone)]
-pub struct Guard(Arc<Mutex<Option<Box<dyn Send>>>>);
+pub struct Guard(Arc<Mutex<Option<Box<dyn Mount>>>>);
 
 impl Guard {
-    pub fn new(guard: Box<dyn Send>) -> Self {
+    pub fn new(guard: Box<dyn Mount>) -> Self {
         Self(Arc::new(Mutex::new(Some(guard))))
     }
 
-    fn take(&self) -> Option<Box<dyn Send>> {
+    fn take(&self) -> Option<Box<dyn Mount>> {
         self.0.lock().ok()?.take()
     }
 }
@@ -82,7 +82,11 @@ pub enum Message {
     PromptCancel,
     TrustAccept,
     Finished(usize, Outcome),
-    Unmounted(usize, bool),
+    Unmounted(usize, Teardown),
+    /// A mount nobody was waiting for ended; it never owned a slot.
+    Orphan(Teardown),
+    /// The window asked to close; mounts are released before exiting.
+    CloseRequest,
     Dismiss,
     Escape,
     Focus(bool),
@@ -94,8 +98,22 @@ pub enum Slot {
     /// is `None` only while unmounting.
     Mounted {
         profile: Profile,
-        guard: Option<Box<dyn Send>>,
+        guard: Option<Box<dyn Mount>>,
     },
+    /// The release could not be confirmed: the drive may still be mapped, so
+    /// its letter stays reserved and nothing is mounted or unmounted blindly.
+    Unconfirmed {
+        profile: Profile,
+    },
+}
+
+impl Slot {
+    fn claimed_letter(&self) -> Option<char> {
+        match self {
+            Slot::Mounted { profile, .. } | Slot::Unconfirmed { profile } => Some(profile.letter),
+            Slot::Idle => None,
+        }
+    }
 }
 
 pub enum Op {
@@ -152,6 +170,10 @@ pub struct App {
     pub panel: Panel,
     pub selected: Option<usize>,
     pub notice: Option<Notice>,
+    /// The window asked to close and mounts are still being released.
+    closing: bool,
+    /// A release during closing ended with a warning: stay open to show it.
+    close_warned: bool,
 }
 
 impl App {
@@ -166,6 +188,8 @@ impl App {
             panel: Panel::Empty,
             selected: None,
             notice: None,
+            closing: false,
+            close_warned: false,
         };
         if !app.slots.is_empty() {
             app.open(0);
@@ -174,13 +198,16 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        keyboard::on_key_press(|key, modifiers| match key.as_ref() {
-            keyboard::Key::Named(keyboard::key::Named::Tab) => {
-                Some(Message::Focus(!modifiers.shift()))
-            }
-            keyboard::Key::Named(keyboard::key::Named::Escape) => Some(Message::Escape),
-            _ => None,
-        })
+        Subscription::batch([
+            keyboard::on_key_press(|key, modifiers| match key.as_ref() {
+                keyboard::Key::Named(keyboard::key::Named::Tab) => {
+                    Some(Message::Focus(!modifiers.shift()))
+                }
+                keyboard::Key::Named(keyboard::key::Named::Escape) => Some(Message::Escape),
+                _ => None,
+            }),
+            window::close_requests().map(|_| Message::CloseRequest),
+        ])
     }
 
     /// Letters not taken by another saved, mounting or mounted disk.
@@ -190,9 +217,7 @@ impl App {
             (self.store.profiles().iter().enumerate()).any(|(i, p)| other(i) && p.letter == l)
         };
         let mounted = |l: char| {
-            (self.slots.iter().enumerate()).any(|(i, s)| {
-                other(i) && matches!(s, Slot::Mounted { profile, .. } if profile.letter == l)
-            })
+            (self.slots.iter().enumerate()).any(|(i, s)| other(i) && s.claimed_letter() == Some(l))
         };
         // A mount in flight already claims its letter.
         let mounting = |l: char| match &self.pending {
@@ -238,6 +263,19 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        // While closing, nothing may replace the notices about how mounts ended.
+        if self.closing
+            && matches!(
+                message,
+                Message::Create
+                    | Message::Edit(_)
+                    | Message::Submit
+                    | Message::Toggle(_)
+                    | Message::Dismiss
+            )
+        {
+            return Task::none();
+        }
         if matches!(
             message,
             Message::Create | Message::Edit(_) | Message::Submit | Message::Toggle(_)
@@ -278,8 +316,20 @@ impl App {
             }
             Message::PromptSubmit => return self.submit_prompt(),
             Message::TrustAccept => return self.accept_trust(),
-            Message::Finished(i, outcome) => return self.finished(i, outcome),
-            Message::Unmounted(i, ok) => self.unmounted(i, ok),
+            Message::Finished(i, outcome) => {
+                let task = self.finished(i, outcome);
+                return if self.closing {
+                    Task::batch([task, self.close_request()])
+                } else {
+                    task
+                };
+            }
+            Message::Unmounted(i, teardown) => {
+                self.unmounted(i, teardown);
+                return self.settle();
+            }
+            Message::Orphan(teardown) => self.orphan(teardown),
+            Message::CloseRequest => return self.close_request(),
             Message::Dismiss => self.notice = None,
             Message::Focus(next) => {
                 return if next {
@@ -355,7 +405,11 @@ impl App {
     }
 
     fn toggle(&mut self, i: usize) -> Task<Message> {
-        if self.pending.is_some() || self.prompt.is_some() || i >= self.slots.len() {
+        if self.pending.is_some()
+            || self.prompt.is_some()
+            || i >= self.slots.len()
+            || matches!(self.slots[i], Slot::Unconfirmed { .. })
+        {
             return Task::none();
         }
         if let Slot::Mounted { guard, .. } = &mut self.slots[i] {
@@ -366,7 +420,7 @@ impl App {
                 index: i,
                 op: Op::Unmount,
             });
-            return Task::perform(release(guard), move |ok| Message::Unmounted(i, ok));
+            return Task::perform(release(guard), move |t| Message::Unmounted(i, t));
         }
         let profile = self.store.profiles()[i].clone();
         if matches!(profile.auth, Auth::Saved(_)) {
@@ -465,7 +519,7 @@ impl App {
             return match outcome {
                 Outcome::Mounted(g) => g
                     .take()
-                    .map_or_else(Task::none, |g| Task::future(release(g)).discard()),
+                    .map_or_else(Task::none, |g| Task::perform(release(g), Message::Orphan)),
                 _ => Task::none(),
             };
         };
@@ -479,8 +533,11 @@ impl App {
                     };
                     self.info(format!("{label} · Montado"));
                 }
-                None => self.fail(format!("{label} · El montaje no devolvió ningún volumen.")),
+                None => self.problem(format!("{label} · El montaje no devolvió ningún volumen.")),
             },
+            Outcome::Trust(_) if self.closing => self.problem(format!(
+                "{label} · No se montó el disco: la huella del servidor no fue aceptada."
+            )),
             Outcome::Trust(fingerprint) => {
                 self.prompt = Some(Prompt::Trust {
                     index: i,
@@ -489,24 +546,102 @@ impl App {
                     fingerprint,
                 });
             }
-            Outcome::Failed(reason) => self.fail(format!("{label} · {reason}")),
+            Outcome::Failed(reason) => self.problem(format!("{label} · {reason}")),
         }
         Task::none()
     }
 
-    fn unmounted(&mut self, i: usize, ok: bool) {
+    fn unmounted(&mut self, i: usize, teardown: Teardown) {
         if self.pending.as_ref().is_some_and(|p| p.index == i) {
             self.pending = None;
         }
-        let label = match std::mem::replace(&mut self.slots[i], Slot::Idle) {
-            Slot::Mounted { profile, .. } => format!("{} ({}:)", profile.name, profile.letter),
-            Slot::Idle => return,
-        };
-        if ok {
-            self.info(format!("{label} · Desmontado"));
-        } else {
-            self.fail(format!("{label} · No se pudo confirmar el desmontaje."));
+        // Only the slot that was unmounting ends here; anything else is stale.
+        if !matches!(self.slots[i], Slot::Mounted { guard: None, .. }) {
+            return;
         }
+        let Slot::Mounted { profile, .. } = std::mem::replace(&mut self.slots[i], Slot::Idle)
+        else {
+            return;
+        };
+        let label = format!("{} ({}:)", profile.name, profile.letter);
+        let (text, error) = describe(&label, &teardown);
+        if matches!(teardown, Teardown::Unconfirmed(_)) {
+            self.slots[i] = Slot::Unconfirmed { profile };
+        }
+        if error {
+            self.problem(text);
+        } else if !self.closing {
+            self.info(text);
+        }
+    }
+
+    /// A mount nobody waited for was released: only a problem is worth showing.
+    fn orphan(&mut self, teardown: Teardown) {
+        let (text, error) = describe("Un montaje no solicitado", &teardown);
+        if error {
+            self.problem(text);
+        }
+    }
+
+    /// An error notice; while closing, every one is kept and the window stays open.
+    fn problem(&mut self, mut text: String) {
+        if self.closing {
+            if let (true, Some(n)) = (self.close_warned, &self.notice) {
+                text = format!("{}\n{text}", n.text);
+            }
+            self.close_warned = true;
+        }
+        self.fail(text);
+    }
+
+    /// Releases every mount off the UI thread; the window exits only once all
+    /// of them have ended without a warning.
+    fn close_request(&mut self) -> Task<Message> {
+        self.closing = true;
+        self.prompt = None;
+        let mut releases = Vec::new();
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if let Slot::Mounted { guard, .. } = slot {
+                if let Some(guard) = guard.take() {
+                    releases.push(Task::perform(release(guard), move |t| {
+                        Message::Unmounted(i, t)
+                    }));
+                }
+            }
+        }
+        releases.push(self.settle());
+        Task::batch(releases)
+    }
+
+    fn settle(&mut self) -> Task<Message> {
+        let busy =
+            self.pending.is_some() || self.slots.iter().any(|s| matches!(s, Slot::Mounted { .. }));
+        if !self.closing || busy {
+            return Task::none();
+        }
+        self.closing = false;
+        if std::mem::take(&mut self.close_warned) {
+            return Task::none();
+        }
+        iced::exit()
+    }
+}
+
+fn describe(label: &str, teardown: &Teardown) -> (String, bool) {
+    match teardown {
+        Teardown::Released => (format!("{label} · Desmontado"), false),
+        Teardown::Warning(why) => (
+            format!(
+                "{label} · Desmontado, pero no se puede garantizar que todas las escrituras llegaran al servidor ({why}). Comprueba los archivos antes de borrar los originales."
+            ),
+            true,
+        ),
+        Teardown::Unconfirmed(why) => (
+            format!(
+                "{label} · No se pudo confirmar el desmontaje ({why}). La unidad puede seguir presente: comprueba la unidad y los archivos antes de continuar."
+            ),
+            true,
+        ),
     }
 }
 
@@ -537,12 +672,13 @@ pub async fn mount_off_ui(
     }
 }
 
-/// Drops the guard (which unmounts) on its own thread; `false` if that thread panicked.
-pub async fn release(guard: Box<dyn Send>) -> bool {
+/// Releases the guard on its own thread; `Unconfirmed` if that thread panicked.
+pub async fn release(guard: Box<dyn Mount>) -> Teardown {
     let (tx, rx) = oneshot::channel();
     thread::spawn(move || {
-        drop(guard);
-        let _ = tx.send(());
+        let _ = tx.send(guard.release());
     });
-    rx.await.is_ok()
+    rx.await.unwrap_or_else(|_| {
+        Teardown::Unconfirmed("la liberación terminó de forma inesperada".into())
+    })
 }

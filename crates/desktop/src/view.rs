@@ -187,9 +187,17 @@ impl App {
                 true,
             ),
             (Slot::Mounted { profile, .. }, _) => (format!("Montado en {}:", profile.letter), true),
+            (Slot::Unconfirmed { profile }, _) => (
+                format!(
+                    "Desmontaje sin confirmar · {}: puede seguir montada",
+                    profile.letter
+                ),
+                false,
+            ),
             (Slot::Idle, _) => ("Sin montar".to_owned(), false),
         };
         let mounted = matches!(self.slots[i], Slot::Mounted { .. });
+        let unconfirmed = matches!(self.slots[i], Slot::Unconfirmed { .. });
         let access = match p.auth {
             Auth::Key(_) => "Clave privada",
             Auth::Saved(_) => "Contraseña guardada",
@@ -241,7 +249,7 @@ impl App {
         let toggle = button_for(
             if mounted { "Desmontar" } else { "Montar" },
             if mounted { Kind::Secondary } else { Kind::Soft },
-            ready.then_some(Message::Toggle(i)),
+            (ready && !unconfirmed).then_some(Message::Toggle(i)),
         )
         .width(112);
         let edit = button_for(

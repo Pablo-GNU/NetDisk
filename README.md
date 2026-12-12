@@ -28,11 +28,11 @@ If `CARGO_TARGET_DIR` is set, the executable is in its `release` folder instead.
 | Password: ask | Typed at each mount, kept only until authentication ends. |
 | Private key | Only the file path is saved; a passphrase, if any, is asked like a password. |
 | Host key | First connection shows the SHA256 fingerprint; the host is pinned only after you accept it. A changed key is refused. |
-| Lifecycle | Each mount lives on its own thread; unmounting (or closing the app) stops it and waits for it. |
+| Lifecycle | Each mount lives on its own thread; unmounting (or closing the app) stops it, waits for it and reports whether the release was clean, released with a write warning, or unconfirmed. |
 
 ## Limitations
 
-- **Preview build: use copies of your data.** Avoid concurrent appends to the same file: one writer can overwrite another. Close files before unmounting or closing NetDisk. Final flush errors on disconnect may not reach the UI; compare file hashes before deleting originals.
+- **Preview build: use copies of your data.** Within one NetDisk mount, appends and truncations to a file are applied one at a time, so concurrent appends no longer overwrite each other; writes from other computers or other mounts are not coordinated. Close files before unmounting or closing NetDisk. NetDisk waits up to 5 s for unflushed writes, then still releases the drive. It warns in red, in Spanish, if a write or flush failed (counted even when the application saw the error), a file was closed with unconfirmed writes, or the wait ran out: those writes may not have reached the server. If the release itself cannot be confirmed, the disk shows "Desmontaje sin confirmar", its letter stays reserved and it cannot be mounted or unmounted from the panel; check the drive in Windows. While closing the window, the panel ignores other actions and stays open to show any such warning (also for a mount that was still connecting); close it again to exit. Compare file hashes before deleting originals.
 - Windows x64 with WinFsp installed; no Linux/macOS support.
 - SFTP only; a password or key is required, no agent or Windows-credential SSO.
 - The UI is in Spanish. Verify the first fingerprint with your server administrator before accepting it. Use a restricted SSH account: the selected folder is not a security sandbox.
