@@ -42,6 +42,12 @@ If `CARGO_TARGET_DIR` is set, the executable is in its `release` folder instead.
 - The UI is in Spanish. Verify the first fingerprint with your server administrator before accepting it. Use a restricted SSH account: the selected folder is not a security sandbox.
 - Throughput depends on the network and server. A direct SFTP transfer is not a benchmark of the mounted drive.
 
+## License
+
+NetDisk's original source is licensed under **GPL-3.0-only** (GNU General Public License version 3 only, not "or later"). See [LICENSE](LICENSE). No WinFsp-specific exception is granted.
+
+NetDisk uses WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos, https://github.com/winfsp/winfsp, through the [winfsp-rs](https://github.com/SnowflakePowered/winfsp-rs) bindings, which are licensed GPLv3.
+
 ## Check the Windows mount
 
 `cargo test --locked -p netdisk-drive -- --ignored --nocapture` temporarily mounts an in-memory volume on an unused letter using a standard x64 WinFsp installation. It exercises Windows file operations and unmounting without contacting an SSH server. `cargo test --locked -p netdisk-desktop --bin netdisk -- --ignored --nocapture` runs an SSH/SFTP server on loopback with synthetic credentials and checks fingerprint confirmation, mounting, reads, writes and unmounting. Run these mount tests separately. To check a specific server, use a disposable remote folder, copy a test file in both directions and compare SHA-256 hashes.
