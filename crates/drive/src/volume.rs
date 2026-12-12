@@ -361,8 +361,7 @@ impl Volume {
             size
         };
         if target != current {
-            handle.truncate(target).map_err(st)?;
-            node.mark_dirty();
+            self.truncate(node, handle.as_ref(), target)?;
         }
         node.size.store(target, SeqCst);
         Ok(node.info())
@@ -371,10 +370,21 @@ impl Volume {
     pub(crate) fn overwrite_node(&self, node: &Node) -> Result<FileInfo, St> {
         let handle = node.writer()?;
         let _exclusive = self.length.write().unwrap_or_else(|e| e.into_inner());
-        handle.truncate(0).map_err(st)?;
+        self.truncate(node, handle.as_ref(), 0)?;
         node.size.store(0, SeqCst);
-        node.mark_dirty();
         Ok(node.info())
+    }
+
+    /// A failed truncation may still have been applied (the reply can be lost):
+    /// like a failed write, it leaves the file dirty and the user warned.
+    fn truncate(&self, node: &Node, handle: &dyn Handle, len: u64) -> Result<(), St> {
+        if let Err(e) = handle.truncate(len) {
+            self.ledger.failed_writes.fetch_add(1, SeqCst);
+            node.mark_dirty();
+            return Err(st(e));
+        }
+        node.mark_dirty();
+        Ok(())
     }
 
     pub(crate) fn flush_node(&self, node: &Node) -> Result<FileInfo, St> {

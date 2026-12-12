@@ -25,6 +25,8 @@ struct State {
     fail_writes: bool,
     fail_flush: bool,
     fail_remove: bool,
+    /// Truncations apply, then report a timeout: the reply was lost.
+    lose_truncate_ack: bool,
 }
 #[derive(Default, Clone)]
 pub(crate) struct Fake(Arc<Mutex<State>>);
@@ -99,14 +101,14 @@ impl Handle for FakeHandle {
         Ok(len)
     }
     fn truncate(&self, len: u64) -> io::Result<()> {
-        self.0
-            .0
-            .lock()
-            .unwrap()
-            .files
+        let mut s = self.0.0.lock().unwrap();
+        s.files
             .get_mut(&self.1)
             .ok_or_else(not_found)?
             .resize(len as usize, 0);
+        if s.lose_truncate_ack {
+            return Err(ErrorKind::TimedOut.into());
+        }
         Ok(())
     }
     fn flush(&self) -> io::Result<()> {
@@ -657,4 +659,23 @@ fn an_explicit_flush_failure_is_remembered_after_a_later_flush_succeeds() {
     vol.flush_node(&a).unwrap();
     assert_eq!(ledger.pending.load(Ordering::SeqCst), 0);
     assert_eq!(ledger.warnings().len(), 1, "{:?}", ledger.warnings());
+}
+
+#[test]
+fn a_truncation_whose_reply_is_lost_is_remembered_after_clean_flush_and_drop() {
+    let (fake, vol, ledger) = setup();
+    fake.put("/a", b"abcdefgh");
+    let (a, _) = vol.open_existing("/a", 0, WRITE).unwrap();
+    fake.0.lock().unwrap().lose_truncate_ack = true;
+    assert!(vol.resize(&a, 2, false).is_err());
+    assert_eq!(fake.bytes("/a"), b"ab", "the server did apply it");
+    assert!(vol.overwrite_node(&a).is_err());
+    assert_eq!(fake.bytes("/a"), b"");
+    fake.0.lock().unwrap().lose_truncate_ack = false;
+    vol.flush_node(&a).unwrap();
+    vol.finish(&a, false, None);
+    drop(a);
+    assert_eq!(ledger.pending.load(Ordering::SeqCst), 0);
+    assert_eq!(ledger.warnings().len(), 1, "{:?}", ledger.warnings());
+    assert!(matches!(crate::outcome(&ledger, 0), Teardown::Warning(_)));
 }

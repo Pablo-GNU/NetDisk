@@ -630,3 +630,22 @@ fn a_stale_mount_cleanup_never_touches_an_active_slot() {
     let _ = a.update(Message::Orphan(Teardown::Released));
     assert!(matches!(&a.slots[0], Slot::Mounted { guard: Some(_), .. }));
 }
+
+#[test]
+fn a_successful_mount_while_closing_does_not_erase_an_earlier_unmount_warning() {
+    let (mut a, _d) = app(&[saved("A", 'P'), saved("B", 'Q')]);
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(mounted(0));
+    let _ = a.update(Message::Toggle(1));
+    let _ = a.update(Message::CloseRequest);
+    let _ = a.update(Message::Unmounted(0, Teardown::Warning("w".into())));
+    let _ = a.update(mounted(1));
+    let _ = a.update(Message::Unmounted(1, Teardown::Released));
+    assert!(a.slots.iter().all(|s| matches!(s, Slot::Idle)));
+    let n = a.notice.as_ref().unwrap();
+    assert!(
+        n.error && n.text.contains("A (P:)") && n.text.contains("(w)"),
+        "{}",
+        n.text
+    );
+}

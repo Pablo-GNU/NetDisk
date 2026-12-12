@@ -531,7 +531,10 @@ impl App {
                         profile,
                         guard: Some(guard),
                     };
-                    self.info(format!("{label} · Montado"));
+                    // A shutdown warning must stay on screen.
+                    if !self.closing {
+                        self.info(format!("{label} · Montado"));
+                    }
                 }
                 None => self.problem(format!("{label} · El montaje no devolvió ningún volumen.")),
             },
