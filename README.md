@@ -29,7 +29,7 @@ If `CARGO_TARGET_DIR` is set, the executable is in its `release` folder instead.
 | Private key | Only the file path is saved; a passphrase, if any, is asked like a password. |
 | Host key | First connection shows the SHA256 fingerprint; the host is pinned only after you accept it. A changed key is refused. |
 | Lifecycle | Each mount lives on its own thread; unmounting (or closing the app) stops it, waits for it and reports whether the release was clean, released with a write warning, or unconfirmed. |
-| Connection loss | NetDisk watches each mount without blocking the window. A watcher checks the SSH transport every 2 s and the panel reads its result every 2 s, so a dropped connection shows as "Desconectado" within about 4 s. An idle drive whose SFTP channel died, or a server that silently vanishes, is found by one small request every ~10 s that waits up to 15 s; two unanswered requests in a row count as lost, so detection takes up to about 50 s (10 + 15 + 10 + 15 s) plus the panel poll. The 30 s SSH keepalive (about 2 minutes) is only a backstop. Ordinary errors such as permission denied, not found or end of file are never treated as a disconnect. |
+| Connection loss | NetDisk watches each mount without blocking the window. Between probes the watcher checks the SSH transport every 2 s and the panel reads its result every 2 s. A probe waits the full SFTP request timeout (60 s) so a busy transfer does not get a shorter deadline. Two consecutive unanswered probes count as lost; a silent server can take about 140 s (10 + 60 + 10 + 60 s) plus the panel poll. SSH keepalive can detect a dropped connection sooner. Ordinary errors such as permission denied, not found or end of file are never treated as a disconnect. |
 
 ## Limitations
 

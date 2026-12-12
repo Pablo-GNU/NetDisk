@@ -53,7 +53,8 @@ struct Timing {
 const WATCH: Timing = Timing {
     tick: Duration::from_secs(2),
     probe_every: 5,
-    probe_timeout: Duration::from_secs(15),
+    // A probe queues behind transfers on the same SFTP channel.
+    probe_timeout: Duration::from_secs(REQUEST_TIMEOUT_SECS),
 };
 
 fn failed(text: impl Into<String>) -> MountError {
@@ -917,6 +918,11 @@ mod tests {
             "SSH_FXP_OPEN must not be sent"
         );
         assert!(seen.lock().unwrap().contains(&7));
+    }
+
+    #[test]
+    fn probes_allow_the_full_sftp_request_budget() {
+        assert!(WATCH.probe_timeout >= Duration::from_secs(REQUEST_TIMEOUT_SECS));
     }
 
     const FAST: Timing = Timing {
