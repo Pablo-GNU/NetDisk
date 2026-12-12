@@ -277,12 +277,20 @@ impl App {
                 ),
                 Tone::Danger,
             ),
-            (Slot::Mounted { profile, .. }, _) if self.has_pending_changes(i) => (
-                format!("Montado en {}: · cambios sin aplicar", profile.letter),
-                Tone::On,
-            ),
-            (Slot::Mounted { profile, .. }, _) => {
-                (format!("Montado en {}:", profile.letter), Tone::On)
+            (
+                Slot::Mounted {
+                    profile, preferred, ..
+                },
+                _,
+            ) => {
+                let mut state = format!("Montado en {}:", profile.letter);
+                if profile.letter != *preferred {
+                    state += &format!(" · temporal (preferida {preferred}:)");
+                }
+                if self.has_pending_changes(i) {
+                    state += " · cambios sin aplicar";
+                }
+                (state, Tone::On)
             }
             (Slot::Unconfirmed { profile }, _) => (
                 format!(
@@ -308,7 +316,14 @@ impl App {
         let ready = self.pending.is_none() && self.prompt.is_none();
         let icon = container(
             column![
-                text(format!("{}:", p.letter)).size(16).font(BOLD).center(),
+                // The letter really mapped, not the saved one, while a drive holds one.
+                text(format!(
+                    "{}:",
+                    self.slots[i].claimed_letter().unwrap_or(p.letter)
+                ))
+                .size(16)
+                .font(BOLD)
+                .center(),
                 container(Space::new(5, 5)).style(style::dot(tone_fg)),
             ]
             .spacing(2)
@@ -447,7 +462,9 @@ impl App {
                     .style(style::notice(p, false)),
             );
         }
-        let letters: Vec<Letter> = self.free_letters(*index).into_iter().map(Letter).collect();
+        let letters: Vec<Letter> = (self.letter_choices(*index).into_iter())
+            .map(Letter)
+            .collect();
         f = f
             .push(
                 row![
@@ -495,6 +512,14 @@ impl App {
                 .spacing(14),
             )
             .push(auth_section(p, form));
+        if let Some(l) = self.unavailable_preferred() {
+            f = f.push(
+                container(text(format!("{l}: está ocupada ahora por Windows u otro disco. Sigue guardada como letra preferida y no cambiará aunque edites otros campos; elige otra letra aquí si quieres cambiarla.")).size(14))
+                    .padding([8, 12])
+                    .width(Fill)
+                    .style(style::notice(p, false)),
+            );
+        }
         if let Some(e) = error {
             f = f.push(
                 container(text(e).size(14))
@@ -560,6 +585,45 @@ impl App {
                 .push(buttons(p, "No", "Sí", Message::PromptCancel, Some(Message::ConsentYes)))
                 .spacing(12)
                 .into()
+            }
+            Prompt::Conflict { index, manual, choice, error } => {
+                let profile = &self.store.profiles()[*index];
+                let letters: Vec<Letter> = self.alternatives(*index).into_iter().map(Letter).collect();
+                let none = letters.is_empty();
+                let mut card = column![
+                    text(format!("La unidad {}: no está disponible", profile.letter)).size(23).font(SEMI),
+                    text(format!("«{}» está configurado en {}:, pero esa letra la usa ahora Windows u otro disco. Puedes montarlo en otra letra solo esta vez: {}: seguirá guardada como preferida y NetDisk la volverá a usar cuando esté libre.", profile.name, profile.letter, profile.letter)).size(14),
+                ]
+                .spacing(12);
+                if *manual {
+                    card = card.push(labeled(
+                        p,
+                        "Letra alternativa",
+                        pick_list(letters, choice.map(Letter), |l| Message::ConflictPick(l.0))
+                            .width(Fill)
+                            .padding(10)
+                            .style(style::pick(p))
+                            .menu_style(style::menu(p)),
+                    ));
+                }
+                if let Some(e) = error {
+                    card = card.push(container(text(e).size(14)).padding([8, 12]).width(Fill).style(style::notice(p, true)));
+                } else if none {
+                    card = card.push(container(text(NO_LETTERS).size(14)).padding([8, 12]).width(Fill).style(style::notice(p, true)));
+                }
+                let mut actions = row![
+                    Space::with_width(Fill),
+                    button_for(p, "Cancelar", Kind::Secondary, Some(Message::PromptCancel)),
+                ]
+                .spacing(10);
+                actions = if *manual {
+                    actions.push(button_for(p, "Montar en esta letra", Kind::Primary, choice.map(|_| Message::PromptSubmit)))
+                } else {
+                    actions
+                        .push(button_for(p, "Asignar manualmente", Kind::Secondary, (!none).then_some(Message::ConflictManual)))
+                        .push(button_for(p, "Autoasignar", Kind::Primary, (!none).then_some(Message::ConflictAuto)))
+                };
+                card.push(actions).into()
             }
             Prompt::Trust { profile, fingerprint, .. } => column![
                 text("¿Confiar en este servidor?").size(23).font(SEMI),

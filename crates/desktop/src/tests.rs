@@ -44,7 +44,10 @@ fn app(profiles: &[String]) -> (App, Dir) {
     if !profiles.is_empty() {
         fs::write(&file, format!("[{}]", profiles.join(","))).unwrap();
     }
-    (App::new(Store::load(file).unwrap(), never), Dir(dir))
+    let mut app = App::new(Store::load(file).unwrap(), never);
+    // Never the machine's real drives.
+    app.drives = no_drives;
+    (app, Dir(dir))
 }
 
 fn ask(name: &str, letter: char) -> String {
@@ -108,6 +111,7 @@ fn pending_mount(app: &App) -> (&Profile, Option<&str>, Option<&str>) {
             profile,
             password,
             fingerprint,
+            ..
         } => (
             profile,
             password.as_ref().map(|p| p.as_str()),
@@ -1549,14 +1553,13 @@ fn the_tray_does_not_offer_a_letter_windows_already_uses() {
     let (mut a, _d) = app(&[saved("A", 'P'), saved("B", 'Q')]);
     a.drives = || bit('P') | bit('C');
     assert_eq!(a.snapshot().mount, vec![(1, "B (Q:)".to_string())]);
-    a.drives = || 0;
+    a.drives = no_drives;
     assert_eq!(a.snapshot().mount.len(), 2);
 }
 
 #[test]
 fn the_tray_does_not_offer_a_letter_held_by_another_active_mapping() {
     let (mut a, _d) = app(&[saved("A", 'P'), saved("B", 'Q')]);
-    a.drives = || 0;
     let _ = a.update(Message::Toggle(0));
     let _ = a.update(mounted(0));
     // Disk 0's active mapping sits on the letter disk 1 has saved (defensive: the editor
@@ -1568,19 +1571,9 @@ fn the_tray_does_not_offer_a_letter_held_by_another_active_mapping() {
         a.snapshot().mount.is_empty(),
         "Q: belongs to the mounted disk 0"
     );
+    // A stale choice is checked again: it asks about the letter, it never mounts.
     tray(&mut a, Action::Mount(1));
-    assert!(a.pending.is_none() && a.prompt.is_none());
-}
-
-#[test]
-fn a_tray_mount_is_revalidated_against_the_drives_in_use_now() {
-    let (mut a, _d) = app(&[saved("A", 'P')]);
-    a.drives = || bit('P');
-    tray(&mut a, Action::Mount(0));
-    assert!(a.pending.is_none() && matches!(a.slots[0], Slot::Idle));
-    a.drives = || 0;
-    tray(&mut a, Action::Mount(0));
-    assert!(is_pending_mount(&a));
+    assert!(a.pending.is_none() && conflict(&a).is_some_and(|c| c.0 == 1));
 }
 
 #[test]
@@ -1602,6 +1595,327 @@ fn a_tray_failure_while_closing_keeps_the_earlier_shutdown_warning() {
         "{}",
         n.text
     );
+}
+
+// ---- S6: letters in use, temporary alternatives ----
+
+fn no_drives() -> u32 {
+    0
+}
+fn d_used() -> u32 {
+    bit('D')
+}
+fn d_z_used() -> u32 {
+    bit('D') | bit('Z')
+}
+fn d_v_used() -> u32 {
+    bit('D') | bit('V')
+}
+fn every_letter_used() -> u32 {
+    u32::MAX
+}
+
+/// (disk, manual, chosen letter, shows an explanation) of the open conflict question.
+fn conflict(a: &App) -> Option<(usize, bool, Option<char>, bool)> {
+    match &a.prompt {
+        Some(Prompt::Conflict {
+            index,
+            manual,
+            choice,
+            error,
+        }) => Some((*index, *manual, *choice, error.is_some())),
+        _ => None,
+    }
+}
+
+fn file(d: &Dir) -> String {
+    fs::read_to_string(d.0.join("discos.json")).unwrap()
+}
+
+fn mounting_letter(a: &App) -> char {
+    pending_mount(a).0.letter
+}
+
+#[test]
+fn a_configured_letter_in_use_asks_and_changes_nothing() {
+    let (mut a, d) = app(&[saved("A", 'D')]);
+    a.drives = d_used;
+    let before = file(&d);
+    let _ = a.update(Message::Toggle(0));
+    assert_eq!(conflict(&a), Some((0, false, None, false)));
+    assert!(a.pending.is_none() && matches!(a.slots[0], Slot::Idle));
+    assert_eq!((a.store.profiles()[0].letter, file(&d)), ('D', before));
+}
+
+#[test]
+fn cancel_escape_and_x_do_not_mount_or_change_the_saved_letter() {
+    for how in 0..3 {
+        let (mut a, d) = app(&[saved("A", 'D')]);
+        (a.drives, a.tray_ready) = (d_used, true);
+        let before = file(&d);
+        let _ = a.update(Message::Toggle(0));
+        let _ = a.update(match how {
+            0 => Message::PromptCancel,
+            1 => Message::Escape,
+            _ => Message::CloseRequest,
+        });
+        assert!(a.prompt.is_none() && a.pending.is_none(), "{how}");
+        assert!(matches!(a.slots[0], Slot::Idle), "{how}");
+        assert_eq!((a.store.profiles()[0].letter, file(&d)), ('D', before));
+    }
+}
+
+#[test]
+fn autoassign_skips_windows_other_disks_even_unmounted_and_mounted_ones() {
+    let (mut a, d) = app(&[saved("A", 'D'), saved("B", 'Y'), saved("C", 'X')]);
+    let _ = a.update(Message::Toggle(2));
+    let _ = a.update(mounted(2));
+    a.drives = || bit('D') | bit('Z') | bit('X');
+    let before = file(&d);
+    let _ = a.update(Message::Toggle(0));
+    assert_eq!(a.alternatives(0).first(), Some(&'W'));
+    let _ = a.update(Message::ConflictAuto);
+    assert_eq!(mounting_letter(&a), 'W');
+    assert_eq!((a.store.profiles()[0].letter, file(&d)), ('D', before));
+}
+
+#[test]
+fn manual_choice_offers_only_available_letters_and_asks_again_for_secrets() {
+    let (mut a, _d) = app(&[ask("A", 'D'), keyed("B", 'Y')]);
+    a.drives = d_z_used;
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(Message::ConflictManual);
+    assert_eq!(conflict(&a), Some((0, true, Some('X'), false)));
+    let _ = a.view(); // the manual question builds
+    for taken in ['D', 'Z', 'Y'] {
+        assert!(!a.alternatives(0).contains(&taken), "{taken}");
+    }
+    let _ = a.update(Message::ConflictPick('Z'));
+    assert_eq!(conflict(&a), Some((0, true, Some('X'), true)));
+    let _ = a.update(Message::ConflictPick('V'));
+    let _ = a.update(Message::PromptSubmit);
+    assert!(a.pending.is_none());
+    assert!(matches!(&a.prompt, Some(Prompt::Secret { profile, .. }) if profile.letter == 'V'));
+    let _ = a.update(Message::PromptInput(Secret::new("clave")));
+    let _ = a.update(Message::PromptSubmit);
+    let (p, pw, _) = pending_mount(&a);
+    assert_eq!((p.letter, pw), ('V', Some("clave")));
+}
+
+#[test]
+fn a_letter_lost_during_the_question_is_never_mounted() {
+    let (mut a, d) = app(&[saved("A", 'D'), keyed("B", 'Y')]);
+    a.drives = d_z_used;
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(Message::ConflictManual);
+    let _ = a.update(Message::ConflictPick('V'));
+    a.drives = d_v_used; // Windows took V.
+    let _ = a.update(Message::PromptSubmit);
+    assert!(
+        a.pending.is_none() && matches!(conflict(&a), Some((0, true, c, true)) if c != Some('V'))
+    );
+    // Another configured disk now owns the next choice.
+    let _ = a.update(Message::ConflictPick('U'));
+    let mut other = a.store.profiles()[1].clone();
+    other.letter = 'U';
+    a.store.save(Some(1), other, None).unwrap();
+    let before = file(&d);
+    let _ = a.update(Message::PromptSubmit);
+    assert!(a.pending.is_none() && conflict(&a).is_some_and(|c| c.3));
+    assert_eq!(file(&d), before);
+}
+
+#[test]
+fn without_free_letters_it_explains_and_mounts_nothing() {
+    let (mut a, d) = app(&[saved("A", 'D')]);
+    a.drives = every_letter_used;
+    let before = file(&d);
+    let _ = a.update(Message::Toggle(0));
+    assert!(a.alternatives(0).is_empty());
+    let _ = a.view(); // the explanation builds
+    for step in [
+        Message::ConflictAuto,
+        Message::ConflictManual,
+        Message::PromptSubmit,
+    ] {
+        let _ = a.update(step);
+        assert_eq!(conflict(&a), Some((0, false, None, true)));
+        assert!(a.pending.is_none());
+    }
+    assert_eq!(file(&d), before);
+}
+
+#[test]
+fn the_temporary_letter_is_shown_reserved_and_never_a_pending_change() {
+    let (mut a, _d) = app(&[keyed("A", 'D'), saved("B", 'Q')]);
+    a.drives = d_used;
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(Message::ConflictAuto);
+    let _ = a.update(Message::PromptSubmit);
+    assert_eq!(mounting_letter(&a), 'Z');
+    let _ = a.update(mounted(0));
+    assert_eq!(a.mounted_profile(0).map(|p| p.letter), Some('Z'));
+    let note = &a.notice.as_ref().unwrap().text;
+    assert!(note.contains("(Z:)") && note.contains("temporal") && note.contains("D:"));
+    assert!(
+        !a.free_letters(Some(1)).contains(&'Z'),
+        "reserved until released"
+    );
+    assert_eq!(a.snapshot().unmount, vec![(0, "A (Z:)".to_string())]);
+    let _ = a.update(Message::Edit(0));
+    assert!(matches!(&a.panel, Panel::Edit { form, .. } if form.letter == Some('D')));
+    assert!(!a.has_pending_changes(0));
+    let _ = a.update(Message::Text(Field::Host, "otro.local".into()));
+    let _ = a.update(Message::Submit);
+    assert!(a.has_pending_changes(0));
+    assert_eq!(a.store.profiles()[0].letter, 'D');
+}
+
+#[test]
+fn d_returns_for_the_next_mount_and_when_it_frees_up_during_the_question() {
+    let (mut a, _d) = app(&[saved("A", 'D')]);
+    a.drives = d_used;
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(Message::ConflictAuto);
+    let _ = a.update(mounted(0));
+    let _ = a.update(Message::Toggle(0));
+    yes(&mut a);
+    let _ = a.update(Message::Unmounted(0, Teardown::Released));
+    assert!(a.free_letters(None).contains(&'Z'), "released");
+    a.drives = no_drives;
+    let _ = a.update(Message::Toggle(0));
+    assert_eq!(mounting_letter(&a), 'D');
+    // Busy again, then free before the answer: Autoasignar goes back to D.
+    let _ = a.update(Message::Finished(0, Outcome::Failed("no".into())));
+    a.drives = d_used;
+    let _ = a.update(Message::Toggle(0));
+    assert!(conflict(&a).is_some());
+    a.drives = no_drives;
+    let _ = a.update(Message::ConflictAuto);
+    assert_eq!(mounting_letter(&a), 'D');
+}
+
+#[test]
+fn losing_the_letter_after_the_secret_or_trust_prompt_asks_again_without_mounting() {
+    let (mut a, _d) = app(&[ask("A", 'D')]);
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(Message::PromptInput(Secret::new("clave")));
+    a.drives = d_used;
+    let _ = a.update(Message::PromptSubmit);
+    assert!(a.pending.is_none() && conflict(&a).is_some());
+    let _ = a.update(Message::PromptCancel);
+    a.drives = no_drives;
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(Message::PromptInput(Secret::new("clave")));
+    let _ = a.update(Message::PromptSubmit);
+    let _ = a.update(Message::Finished(0, Outcome::Trust("SHA256:x".into())));
+    assert!(matches!(a.prompt, Some(Prompt::Trust { .. })));
+    a.drives = d_used;
+    let _ = a.update(Message::TrustAccept);
+    assert!(a.pending.is_none() && conflict(&a).is_some());
+}
+
+#[test]
+fn a_busy_letter_after_a_failed_attempt_is_found_by_occupancy_not_by_text() {
+    let (mut a, _d) = app(&[saved("A", 'D')]);
+    let _ = a.update(Message::Toggle(0));
+    a.drives = d_used;
+    let _ = a.update(Message::Finished(
+        0,
+        Outcome::Failed("cualquier texto".into()),
+    ));
+    assert!(matches!(a.slots[0], Slot::Idle) && conflict(&a).is_some());
+    let _ = a.update(Message::PromptCancel);
+    a.drives = no_drives;
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(Message::Finished(0, Outcome::Failed("denegado".into())));
+    assert!(conflict(&a).is_none() && a.notice.as_ref().is_some_and(|n| n.error));
+}
+
+#[test]
+fn reconnecting_a_configured_letter_now_in_use_asks_instead_of_mounting() {
+    let (mut a, _d, lost) = linked(&[saved("A", 'P')], Teardown::Released);
+    cut(&mut a, &lost);
+    let _ = a.update(Message::Reconnect(0));
+    yes(&mut a);
+    a.drives = || bit('P');
+    let _ = a.update(Message::Reconnected(0, Teardown::Released));
+    assert!(a.pending.is_none() && conflict(&a).is_some());
+}
+
+#[test]
+fn a_stale_tray_mount_asks_about_the_letter_and_brings_the_window_forward() {
+    let (mut a, _d) = app(&[saved("A", 'P')]);
+    a.drives = || bit('P');
+    a.hidden = true;
+    tray(&mut a, Action::Mount(0));
+    assert!(a.pending.is_none() && matches!(a.slots[0], Slot::Idle));
+    assert!(conflict(&a).is_some() && !a.hidden);
+    let _ = a.update(Message::PromptCancel);
+    a.drives = no_drives;
+    tray(&mut a, Action::Mount(0));
+    assert!(is_pending_mount(&a));
+    // Never the opposite action: a mounted disk ignores a stale Montar.
+    let _ = a.update(mounted(0));
+    tray(&mut a, Action::Mount(0));
+    assert!(a.prompt.is_none() && guards_kept(&a));
+}
+
+#[test]
+fn creating_validates_the_choice_and_the_submit_again() {
+    let (mut a, _d) = app(&[keyed("A", 'Q')]);
+    a.drives = || bit('Z');
+    let _ = a.update(Message::Create);
+    assert!(matches!(&a.panel, Panel::Edit { form, .. } if form.letter == Some('Y')));
+    let _ = a.update(Message::Letter('Z'));
+    assert!(
+        matches!(&a.panel, Panel::Edit { form, error: Some(_), .. } if form.letter == Some('Y'))
+    );
+    let _ = a.update(Message::Letter('X'));
+    let _ = a.update(Message::Text(Field::Name, "B".into()));
+    let _ = a.update(Message::Text(Field::Host, "h.local".into()));
+    let _ = a.update(Message::Text(Field::User, "dev".into()));
+    a.drives = || bit('X');
+    let _ = a.update(Message::Submit);
+    assert_eq!(a.store.profiles().len(), 1);
+    assert!(matches!(&a.panel, Panel::Edit { error: Some(e), .. } if e.contains("letra")));
+}
+
+#[test]
+fn an_externally_taken_preferred_letter_stays_until_the_user_changes_it() {
+    let (mut a, _d) = app(&[keyed("A", 'D')]);
+    a.drives = d_used;
+    let _ = a.update(Message::Edit(0));
+    assert!(a.letter_choices(Some(0)).contains(&'D'));
+    assert_eq!(a.unavailable_preferred(), Some('D'));
+    let _ = a.update(Message::Text(Field::Host, "otro.local".into()));
+    let _ = a.update(Message::Submit);
+    let saved = &a.store.profiles()[0];
+    assert_eq!((saved.letter, saved.host.as_str()), ('D', "otro.local"));
+    assert!(a.notice.as_ref().is_some_and(|n| !n.error));
+    // Changing it is explicit, and the new letter is checked again when saving.
+    let _ = a.update(Message::Letter('Z'));
+    assert_eq!(a.unavailable_preferred(), None);
+    a.drives = d_z_used;
+    let _ = a.update(Message::Submit);
+    assert_eq!(a.store.profiles()[0].letter, 'D');
+    assert!(matches!(&a.panel, Panel::Edit { error: Some(e), .. } if e.contains("letra")));
+}
+
+#[test]
+fn a_disks_own_mount_is_not_an_external_collision() {
+    let (mut a, _d) = app(&[keyed("A", 'P')]);
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(Message::PromptSubmit);
+    let _ = a.update(mounted(0));
+    a.drives = || bit('P'); // Windows shows the mount itself.
+    let _ = a.update(Message::Edit(0));
+    assert!(a.free_letters(Some(0)).contains(&'P') && !a.free_letters(None).contains(&'P'));
+    assert_eq!(a.unavailable_preferred(), None);
+    let _ = a.update(Message::Text(Field::Host, "otro.local".into()));
+    let _ = a.update(Message::Submit);
+    assert!(matches!(&a.panel, Panel::Edit { error: None, .. }));
+    assert_eq!(a.store.profiles()[0].letter, 'P');
 }
 
 // ---- Theme: preference, persistence, switching, contrast ----

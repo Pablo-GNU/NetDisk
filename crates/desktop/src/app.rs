@@ -85,6 +85,9 @@ pub enum Message {
     PromptSubmit,
     PromptCancel,
     TrustAccept,
+    ConflictAuto,
+    ConflictManual,
+    ConflictPick(char),
     Finished(usize, Outcome),
     Unmounted(usize, Teardown),
     /// Polls every mount's cheap connection-loss flag.
@@ -114,6 +117,8 @@ pub enum Slot {
     /// is `None` only while unmounting.
     Mounted {
         profile: Profile,
+        /// The letter saved when it was mounted; `profile.letter` is the one really mapped.
+        preferred: char,
         guard: Option<Box<dyn Mount>>,
     },
     /// The release could not be confirmed: the drive may still be mapped, so
@@ -126,13 +131,14 @@ pub enum Slot {
     /// releasing, or after a release that ended with `warning`, which must be acknowledged.
     Lost {
         profile: Profile,
+        preferred: char,
         guard: Option<Box<dyn Mount>>,
         warning: Option<String>,
     },
 }
 
 impl Slot {
-    fn claimed_letter(&self) -> Option<char> {
+    pub(crate) fn claimed_letter(&self) -> Option<char> {
         match self {
             Slot::Mounted { profile, .. }
             | Slot::Unconfirmed { profile }
@@ -144,7 +150,10 @@ impl Slot {
 
 pub enum Op {
     Mount {
+        /// Carries the letter of this attempt, which may be a temporary alternative.
         profile: Profile,
+        /// The saved letter when the attempt started.
+        preferred: char,
         password: Option<Zeroizing<String>>,
         /// Accepted host-key fingerprint sent with this attempt (read by tests).
         #[cfg_attr(not(test), allow(dead_code))]
@@ -180,6 +189,13 @@ pub enum Prompt {
         index: usize,
         profile: Profile,
         input: Zeroizing<String>,
+    },
+    /// The configured letter is taken: asks how to mount this once.
+    Conflict {
+        index: usize,
+        manual: bool,
+        choice: Option<char>,
+        error: Option<String>,
     },
     Trust {
         index: usize,
@@ -317,6 +333,7 @@ impl App {
                 Slot::Mounted {
                     profile,
                     guard: Some(_),
+                    ..
                 }
                 | Slot::Lost {
                     profile,
@@ -340,18 +357,34 @@ impl App {
         self.published = Some(snapshot);
     }
 
-    /// An idle disk whose letter is neither used by Windows (`used`) nor held by another
-    /// active mapping. Advisory only: the mount itself, through WinFsp, stays the authority.
+    /// An idle disk whose letter nobody holds. Advisory only: the mount itself, through
+    /// WinFsp, stays the authority.
     fn mountable(&self, i: usize, used: u32) -> bool {
         let Some(p) = self.store.profiles().get(i) else {
             return false;
         };
-        let held = (self.slots.iter().enumerate())
-            .any(|(j, s)| j != i && s.claimed_letter() == Some(p.letter));
-        matches!(self.slots.get(i), Some(Slot::Idle))
-            && p.letter.is_ascii_uppercase()
-            && used >> (p.letter as u32 - 'A' as u32) & 1 == 0
-            && !held
+        matches!(self.slots.get(i), Some(Slot::Idle)) && !self.taken(used, Some(i), p.letter)
+    }
+
+    /// Whether `letter` cannot be mapped for disk `index` (`None`: a new disk) right now:
+    /// used by Windows, saved for another disk (mounted or not), mapped by another disk in
+    /// any state, or claimed by another mount in flight. The disk's own active mapping or
+    /// in-flight mount is not a collision, though Windows shows it as used.
+    fn taken(&self, used: u32, index: Option<usize>, letter: char) -> bool {
+        let other = |i: usize| Some(i) != index;
+        let own = index.is_some_and(|i| {
+            self.slots.get(i).and_then(Slot::claimed_letter) == Some(letter)
+                || matches!(&self.pending, Some(Pending { index: p, op: Op::Mount { profile, .. } })
+                    if *p == i && profile.letter == letter)
+        });
+        !letter.is_ascii_uppercase()
+            || (used >> (letter as u32 - 'A' as u32) & 1 == 1 && !own)
+            || (self.store.profiles().iter().enumerate())
+                .any(|(i, p)| other(i) && p.letter == letter)
+            || (self.slots.iter().enumerate())
+                .any(|(i, s)| other(i) && s.claimed_letter() == Some(letter))
+            || matches!(&self.pending, Some(Pending { index: p, op: Op::Mount { profile, .. } })
+                if other(*p) && profile.letter == letter)
     }
 
     fn holds_guard(&self, i: usize) -> bool {
@@ -383,35 +416,56 @@ impl App {
         ])
     }
 
-    /// Letters not taken by another saved, mounting or mounted disk.
+    /// Letters nobody holds for disk `index` (`None`: a new disk).
     pub fn free_letters(&self, index: Option<usize>) -> Vec<char> {
-        let other = |i: usize| Some(i) != index;
-        let saved = |l: char| {
-            (self.store.profiles().iter().enumerate()).any(|(i, p)| other(i) && p.letter == l)
-        };
-        let mounted = |l: char| {
-            (self.slots.iter().enumerate()).any(|(i, s)| other(i) && s.claimed_letter() == Some(l))
-        };
-        // A mount in flight already claims its letter.
-        let mounting = |l: char| match &self.pending {
-            Some(Pending {
-                index: i,
-                op: Op::Mount { profile, .. },
-            }) => other(*i) && profile.letter == l,
-            _ => false,
-        };
-        LETTERS
-            .chars()
-            .filter(|&l| !saved(l) && !mounted(l) && !mounting(l))
+        let used = (self.drives)();
+        (LETTERS.chars())
+            .filter(|&l| !self.taken(used, index, l))
             .collect()
     }
 
-    /// The saved profile differs from what is mounted right now.
-    pub fn has_pending_changes(&self, index: usize) -> bool {
-        matches!((&self.slots[index], self.store.profiles().get(index)),
-            (Slot::Mounted { profile, .. }, Some(saved)) if profile != saved)
+    /// Letters a conflicting disk may use for this mount only; its own preferred one is
+    /// not an alternative.
+    pub fn alternatives(&self, index: usize) -> Vec<char> {
+        let preferred = self.store.profiles().get(index).map(|p| p.letter);
+        (self.free_letters(Some(index)).into_iter())
+            .filter(|&l| Some(l) != preferred)
+            .collect()
     }
 
+    /// What the editor may offer: the free letters plus the disk's own saved one, which
+    /// stays selectable even while something else holds it.
+    pub fn letter_choices(&self, index: Option<usize>) -> Vec<char> {
+        let mut free = self.free_letters(index);
+        if let Some(p) = index.and_then(|i| self.store.profiles().get(i))
+            && !free.contains(&p.letter)
+        {
+            free.insert(0, p.letter);
+        }
+        free
+    }
+
+    /// The saved letter of the disk being edited when it is kept but taken right now.
+    pub fn unavailable_preferred(&self) -> Option<char> {
+        let Panel::Edit {
+            index: Some(i),
+            form,
+            ..
+        } = &self.panel
+        else {
+            return None;
+        };
+        let saved = self.store.profiles().get(*i)?.letter;
+        (form.letter == Some(saved) && self.taken((self.drives)(), Some(*i), saved))
+            .then_some(saved)
+    }
+
+    /// The saved profile differs from what is mounted right now; a temporary letter does not count.
+    pub fn has_pending_changes(&self, index: usize) -> bool {
+        matches!((&self.slots[index], self.store.profiles().get(index)),
+            (Slot::Mounted { profile, preferred, .. }, Some(saved))
+                if Profile { letter: *preferred, ..profile.clone() } != *saved)
+    }
     fn open(&mut self, index: usize) {
         self.selected = Some(index);
         self.panel = Panel::Edit {
@@ -507,7 +561,7 @@ impl App {
                 Field::User => f.user = value,
                 Field::Root => f.root = value,
             }),
-            Message::Letter(l) => self.edit(|f| f.letter = Some(l)),
+            Message::Letter(l) => self.pick_letter(l),
             Message::Method(m) => self.edit(|f| f.method = m),
             Message::SaveToggled(on) => self.edit(|f| f.save = on),
             Message::Password(s) => self.edit(|f| f.password = s.0),
@@ -522,6 +576,9 @@ impl App {
             }
             Message::PromptSubmit => return self.submit_prompt(),
             Message::TrustAccept => return self.accept_trust(),
+            Message::ConflictAuto => return self.resolve(None),
+            Message::ConflictManual => self.conflict_manual(),
+            Message::ConflictPick(l) => self.conflict_pick(l),
             Message::Finished(i, outcome) => {
                 let task = self.finished(i, outcome);
                 return if self.closing {
@@ -561,6 +618,19 @@ impl App {
         }
     }
 
+    /// A letter picked in the editor: only one that is still available is taken.
+    fn pick_letter(&mut self, letter: char) {
+        let Panel::Edit { index, .. } = &self.panel else {
+            return;
+        };
+        if self.letter_choices(*index).contains(&letter) {
+            return self.edit(|f| f.letter = Some(letter));
+        }
+        if let Panel::Edit { error, .. } = &mut self.panel {
+            *error = Some(unavailable(letter));
+        }
+    }
+
     fn create(&mut self) -> Task<Message> {
         let free = self.free_letters(None);
         if free.is_empty() {
@@ -581,7 +651,12 @@ impl App {
             return;
         };
         let index = *index;
+        // The list the user chose from may be stale: check the letter again.
+        let choices = self.letter_choices(index);
         let saved = form.submit().and_then(|(profile, password)| {
+            if !choices.contains(&profile.letter) {
+                return Err(unavailable(profile.letter));
+            }
             self.store
                 .save(index, profile, password.as_ref().map(|p| p.as_str()))
         });
@@ -639,6 +714,16 @@ impl App {
             return Task::none();
         }
         let profile = self.store.profiles()[i].clone();
+        // Ask about the letter before asking for any secret.
+        if self.taken((self.drives)(), Some(i), profile.letter) {
+            self.conflict(i, None);
+            return Task::none();
+        }
+        self.begin(i, profile)
+    }
+
+    /// Continues a mount whose letter is settled: a saved password mounts, anything else asks.
+    fn begin(&mut self, i: usize, profile: Profile) -> Task<Message> {
         if matches!(profile.auth, Auth::Saved(_)) {
             return self.start_mount(i, profile, None, None);
         }
@@ -650,7 +735,85 @@ impl App {
         text_input::focus(PROMPT_INPUT)
     }
 
+    /// Asks how to mount disk `i` this once. Nothing else is kept from the attempt, so a
+    /// secret typed for it is never reused for another letter or an edited endpoint.
+    fn conflict(&mut self, i: usize, error: Option<String>) {
+        self.prompt = Some(Prompt::Conflict {
+            index: i,
+            manual: false,
+            choice: None,
+            error,
+        });
+    }
+
+    fn conflict_manual(&mut self) {
+        let Some(Prompt::Conflict { index, .. }) = &self.prompt else {
+            return;
+        };
+        let choice = self.alternatives(*index).first().copied();
+        if let Some(Prompt::Conflict {
+            manual,
+            choice: chosen,
+            error,
+            ..
+        }) = &mut self.prompt
+        {
+            *manual = choice.is_some();
+            *chosen = choice;
+            *error = choice.is_none().then(|| NO_LETTERS.to_owned());
+        }
+    }
+
+    fn conflict_pick(&mut self, letter: char) {
+        let Some(Prompt::Conflict { index, .. }) = &self.prompt else {
+            return;
+        };
+        let free = self.alternatives(*index).contains(&letter);
+        if let Some(Prompt::Conflict { choice, error, .. }) = &mut self.prompt {
+            if free {
+                *choice = Some(letter);
+                *error = None;
+            } else {
+                *error = Some(unavailable(letter));
+            }
+        }
+    }
+
+    /// Mounts with the saved letter if it is free again, else with the chosen alternative
+    /// (the first one for Autoasignar). Everything is checked now, not when it was offered.
+    fn resolve(&mut self, pick: Option<char>) -> Task<Message> {
+        let Some(Prompt::Conflict { index, .. }) = &self.prompt else {
+            return Task::none();
+        };
+        let i = *index;
+        let mut profile = self.store.profiles()[i].clone();
+        let free = self.alternatives(i);
+        let letter = match pick {
+            _ if pick.is_none() && !self.taken((self.drives)(), Some(i), profile.letter) => {
+                profile.letter
+            }
+            Some(l) if free.contains(&l) => l,
+            _ if pick.is_none() && !free.is_empty() => free[0],
+            _ => {
+                let why = pick.map_or_else(|| NO_LETTERS.to_owned(), unavailable);
+                self.prompt = Some(Prompt::Conflict {
+                    index: i,
+                    manual: pick.is_some(),
+                    choice: pick.and(free.first().copied()),
+                    error: Some(why),
+                });
+                return Task::none();
+            }
+        };
+        self.prompt = None;
+        profile.letter = letter;
+        self.begin(i, profile)
+    }
+
     fn submit_prompt(&mut self) -> Task<Message> {
+        if let Some(Prompt::Conflict { choice, .. }) = &self.prompt {
+            return self.resolve(*choice);
+        }
         let (index, profile, input) = match self.prompt.take() {
             Some(Prompt::Secret {
                 index,
@@ -690,8 +853,17 @@ impl App {
     }
 
     fn cancel_prompt(&mut self) {
-        if matches!(self.prompt.take(), Some(Prompt::Trust { .. })) {
-            self.fail("No se montó el disco: la huella del servidor no fue aceptada.");
+        match self.prompt.take() {
+            Some(Prompt::Trust { .. }) => {
+                self.fail("No se montó el disco: la huella del servidor no fue aceptada.");
+            }
+            Some(Prompt::Conflict { index, .. }) => {
+                let name = self.store.profiles()[index].name.clone();
+                self.info(format!(
+                    "{name} · No se montó. La letra guardada no ha cambiado."
+                ));
+            }
+            _ => {}
         }
     }
 
@@ -806,10 +978,14 @@ impl App {
         match action {
             Action::Open => self.show(),
             Action::Quit => self.quit(),
-            Action::Mount(i) if self.mountable(i, (self.drives)()) => self.toggle(i),
+            // A stale Montar of a disk whose letter has been taken asks about the letter.
+            Action::Mount(i) if matches!(self.slots.get(i), Some(Slot::Idle)) && !self.closing => {
+                let task = self.toggle(i);
+                self.forward(task)
+            }
             Action::Unmount(i) if self.holds_guard(i) => {
                 self.ask_release(Purpose::Unmount, vec![i]);
-                Task::none()
+                self.forward(Task::none())
             }
             Action::Mount(_) | Action::Unmount(_) => Task::none(),
             Action::Failed(why) => {
@@ -823,6 +999,14 @@ impl App {
         }
     }
 
+    /// A prompt raised from the tray must be seen, even if the window is only behind others.
+    fn forward(&mut self, task: Task<Message>) -> Task<Message> {
+        if self.prompt.is_some() {
+            return Task::batch([task, self.show()]);
+        }
+        task
+    }
+
     fn start_mount(
         &mut self,
         index: usize,
@@ -830,6 +1014,15 @@ impl App {
         password: Option<Zeroizing<String>>,
         fingerprint: Option<String>,
     ) -> Task<Message> {
+        // Prompts took time: the letter must still be free right before the attempt.
+        if self.taken((self.drives)(), Some(index), profile.letter) {
+            let why = (self.store.profiles().get(index))
+                .is_some_and(|p| p.letter != profile.letter)
+                .then(|| unavailable(profile.letter));
+            self.conflict(index, why);
+            return Task::none();
+        }
+        let preferred = (self.store.profiles().get(index)).map_or(profile.letter, |p| p.letter);
         let task = Task::perform(
             mount_off_ui(
                 self.mount,
@@ -843,6 +1036,7 @@ impl App {
             index,
             op: Op::Mount {
                 profile,
+                preferred,
                 password,
                 fingerprint,
             },
@@ -859,7 +1053,10 @@ impl App {
             }
         };
         let Some(Op::Mount {
-            profile, password, ..
+            profile,
+            preferred,
+            password,
+            ..
         }) = op
         else {
             // Nobody is waiting for this result: still release a mount.
@@ -874,13 +1071,19 @@ impl App {
         match outcome {
             Outcome::Mounted(g) => match g.take() {
                 Some(guard) => {
+                    let temporary = profile.letter != preferred;
                     self.slots[i] = Slot::Mounted {
                         profile,
+                        preferred,
                         guard: Some(guard),
                     };
                     // A shutdown warning must stay on screen.
                     if !self.closing {
-                        self.info(format!("{label} · Montado"));
+                        self.info(if temporary {
+                            format!("{label} · Montado con letra temporal; {preferred}: sigue siendo la preferida.")
+                        } else {
+                            format!("{label} · Montado")
+                        });
                     }
                 }
                 None => self.problem(format!("{label} · El montaje no devolvió ningún volumen.")),
@@ -896,6 +1099,18 @@ impl App {
                     fingerprint,
                 });
             }
+            // WinFsp reports a busy letter only as text. Windows' drive map is the evidence.
+            Outcome::Failed(_)
+                if !self.closing && self.taken((self.drives)(), Some(i), profile.letter) =>
+            {
+                self.conflict(
+                    i,
+                    Some(format!(
+                        "La letra {}: se ocupó justo antes de montar.",
+                        profile.letter
+                    )),
+                );
+            }
             Outcome::Failed(reason) => self.problem(format!("{label} · {reason}")),
         }
         Task::none()
@@ -904,7 +1119,7 @@ impl App {
     fn unmounted(&mut self, i: usize, teardown: Teardown) {
         // Only the slot that was unmounting ends here; anything else is stale and must
         // not clear whatever else is pending for the same disk.
-        let Some(profile) = self.take_releasing(i) else {
+        let Some((profile, _)) = self.take_releasing(i) else {
             return;
         };
         if matches!(&self.pending, Some(p) if p.index == i && matches!(p.op, Op::Unmount)) {
@@ -924,7 +1139,7 @@ impl App {
 
     /// The profile of slot `i` when its guard is out for release (and the slot becomes
     /// idle); `None` for any other slot, so stale results change nothing.
-    fn take_releasing(&mut self, i: usize) -> Option<Profile> {
+    fn take_releasing(&mut self, i: usize) -> Option<(Profile, char)> {
         if !matches!(
             self.slots[i],
             Slot::Mounted { guard: None, .. }
@@ -937,7 +1152,12 @@ impl App {
             return None;
         }
         match std::mem::replace(&mut self.slots[i], Slot::Idle) {
-            Slot::Mounted { profile, .. } | Slot::Lost { profile, .. } => Some(profile),
+            Slot::Mounted {
+                profile, preferred, ..
+            }
+            | Slot::Lost {
+                profile, preferred, ..
+            } => Some((profile, preferred)),
             _ => None,
         }
     }
@@ -957,14 +1177,18 @@ impl App {
             if !guard.lost() {
                 continue;
             }
-            let Slot::Mounted { profile, guard } =
-                std::mem::replace(&mut self.slots[i], Slot::Idle)
+            let Slot::Mounted {
+                profile,
+                preferred,
+                guard,
+            } = std::mem::replace(&mut self.slots[i], Slot::Idle)
             else {
                 continue;
             };
             let label = format!("{} ({}:)", profile.name, profile.letter);
             self.slots[i] = Slot::Lost {
                 profile,
+                preferred,
                 guard,
                 warning: None,
             };
@@ -1016,7 +1240,7 @@ impl App {
             return Task::none();
         }
         self.pending = None;
-        let Some(profile) = self.take_releasing(i) else {
+        let Some((profile, preferred)) = self.take_releasing(i) else {
             return Task::none();
         };
         let label = format!("{} ({}:)", profile.name, profile.letter);
@@ -1031,6 +1255,7 @@ impl App {
                 self.problem(warning.clone());
                 self.slots[i] = Slot::Lost {
                     profile,
+                    preferred,
                     guard: None,
                     warning: Some(warning),
                 };
@@ -1095,6 +1320,12 @@ impl App {
         }
         iced::exit()
     }
+}
+
+pub const NO_LETTERS: &str = "No quedan letras libres: Windows u otros discos de NetDisk las usan todas. Libera una unidad o desmonta otro disco y vuelve a intentarlo.";
+
+fn unavailable(letter: char) -> String {
+    format!("La letra {letter}: ya no está disponible. Elige otra letra.")
 }
 
 fn logical_drives() -> u32 {
