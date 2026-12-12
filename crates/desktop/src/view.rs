@@ -455,6 +455,25 @@ impl App {
                 .spacing(12)
                 .into()
             }
+            Prompt::Release { purpose, disks, asked } => {
+                let label = self
+                    .mounted_profile(disks[*asked])
+                    .map_or_else(String::new, |p| format!("{} ({}:)", p.name, p.letter));
+                let (title, detail) = match purpose {
+                    Purpose::Unmount => (format!("¿Desmontar {label}?"), "La unidad dejará de estar disponible en este equipo."),
+                    Purpose::Reconnect => (format!("¿Desmontar {label} para reconectar?"), "Se libera la conexión anterior y después se vuelve a montar el disco."),
+                    Purpose::Quit => (format!("¿Desmontar {label} y cerrar NetDisk?"), "NetDisk no se cierra ni desmonta nada hasta que confirmes todos los discos."),
+                };
+                let progress = (disks.len() > 1).then(|| faint(format!("Disco {} de {}", asked + 1, disks.len()), 13));
+                column![
+                    text(title).size(23).font(SEMI),
+                    text(detail).size(14),
+                ]
+                .push_maybe(progress)
+                .push(buttons("No", "Sí", Message::PromptCancel, Some(Message::ConsentYes)))
+                .spacing(12)
+                .into()
+            }
             Prompt::Trust { profile, fingerprint, .. } => column![
                 text("¿Confiar en este servidor?").size(23).font(SEMI),
                 text(format!("NetDisk no reconoce la huella de {}. Comprueba que coincide con la del servidor antes de continuar.", address(profile))).size(14),

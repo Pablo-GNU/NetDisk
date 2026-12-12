@@ -1,0 +1,636 @@
+//! Windows notification-area icon with a native context menu.
+//!
+//! The icon lives on its own thread with a hidden top-level window (a message-only window
+//! would not receive the `TaskbarCreated` broadcast sent when Explorer restarts). It holds no
+//! application logic: it shows the latest [`Snapshot`] published by the panel and forwards
+//! validated [`Action`]s through a channel. Menu command ids are positions in the snapshot
+//! that was shown, never data taken from a message, so a forged message cannot name an
+//! arbitrary drive.
+
+use std::cell::{Cell, RefCell};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, DispatchMessageW, EndMenu, GetCursorPos, GetMessageW, MF_DISABLED,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, TranslateMessage, UnregisterClassW, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP,
+    WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+};
+
+/// Window class of the hidden tray window.
+pub(crate) const WINDOW_CLASS: &str = "NetDiskTrayWindow";
+/// Notification-area callback message (`WM_APP + 1`); `lParam` carries the mouse message.
+pub(crate) const CALLBACK_MESSAGE: u32 = WM_APP + 1;
+
+const ID_OPEN: u32 = 1;
+const ID_QUIT: u32 = 2;
+const MOUNT_BASE: u32 = 0x1000;
+const UNMOUNT_BASE: u32 = 0x2000;
+const MAX_ENTRIES: usize = 256;
+const MAX_LABEL: usize = 64;
+const START_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Action {
+    Open,
+    Quit,
+    Mount(usize),
+    Unmount(usize),
+    Failed(String),
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Snapshot {
+    pub mount: Vec<(usize, String)>,
+    pub unmount: Vec<(usize, String)>,
+    pub has_mounts: bool,
+    pub can_quit: bool,
+}
+
+pub(crate) struct Tray {
+    snapshot: Arc<Mutex<Snapshot>>,
+    hwnd: isize,
+    stopping: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Tray {
+    /// Creates the icon. Fails (with Spanish text) if the window or icon cannot be created.
+    pub(crate) fn start() -> Result<(Self, UnboundedReceiver<Action>), String> {
+        let (tx, rx) = unbounded();
+        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let ctx = Ctx {
+            tx,
+            snapshot: snapshot.clone(),
+            stopping: stopping.clone(),
+            taskbar_msg: 0,
+            icon: 0,
+        };
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("netdisk-tray".into())
+            .spawn(move || run(ctx, ready_tx))
+            .map_err(|e| format!("No se pudo iniciar el icono de la bandeja: {e}"))?;
+        match ready_rx.recv_timeout(START_TIMEOUT) {
+            Ok(Ok(hwnd)) => Ok((
+                Self {
+                    snapshot,
+                    hwnd,
+                    stopping,
+                    thread: Some(thread),
+                },
+                rx,
+            )),
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(e)
+            }
+            Err(_) => Err("El icono de la bandeja no respondió al iniciarse.".to_string()),
+        }
+    }
+
+    /// Replaces the data the next context menu is built from.
+    pub(crate) fn publish(&self, snapshot: Snapshot) {
+        *lock(&self.snapshot) = snapshot;
+    }
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        // SAFETY: posting to a window handle is valid even if the window is already gone.
+        unsafe { PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0) };
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn lock(m: &Mutex<Snapshot>) -> MutexGuard<'_, Snapshot> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ---------------------------------------------------------------- pure menu model
+
+#[derive(Debug, PartialEq, Eq)]
+enum Entry {
+    Item {
+        id: u32,
+        text: String,
+        enabled: bool,
+    },
+    Submenu {
+        text: String,
+        items: Vec<(u32, String)>,
+    },
+    Separator,
+}
+
+/// Strips control characters, bounds the length and doubles `&` so it is not a mnemonic.
+fn label(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_LABEL)
+        .collect();
+    let clean = clean.trim();
+    if clean.is_empty() {
+        return "(sin nombre)".to_string();
+    }
+    clean.replace('&', "&&")
+}
+
+fn list(text: &str, base: u32, entries: &[(usize, String)]) -> Entry {
+    if entries.is_empty() {
+        return Entry::Item {
+            id: 0,
+            text: text.to_string(),
+            enabled: false,
+        };
+    }
+    let items = entries
+        .iter()
+        .take(MAX_ENTRIES)
+        .enumerate()
+        .map(|(pos, (_, name))| (base + pos as u32, label(name)))
+        .collect();
+    Entry::Submenu {
+        text: text.to_string(),
+        items,
+    }
+}
+
+fn build_menu(s: &Snapshot) -> Vec<Entry> {
+    let quit = if s.has_mounts {
+        "Desmontar todo y cerrar"
+    } else {
+        "Cerrar"
+    };
+    vec![
+        Entry::Item {
+            id: ID_OPEN,
+            text: "Abrir".into(),
+            enabled: true,
+        },
+        list("Montar", MOUNT_BASE, &s.mount),
+        list("Desmontar", UNMOUNT_BASE, &s.unmount),
+        Entry::Separator,
+        Entry::Item {
+            id: ID_QUIT,
+            text: quit.into(),
+            enabled: s.can_quit,
+        },
+    ]
+}
+
+/// Maps a chosen command id back to an action, only if it is valid for the snapshot shown.
+fn resolve(s: &Snapshot, id: u32) -> Option<Action> {
+    let pick = |base: u32, entries: &[(usize, String)]| {
+        let pos = id.checked_sub(base)? as usize;
+        if pos >= MAX_ENTRIES {
+            return None;
+        }
+        entries.get(pos).map(|(index, _)| *index)
+    };
+    match id {
+        ID_OPEN => Some(Action::Open),
+        ID_QUIT if s.can_quit => Some(Action::Quit),
+        MOUNT_BASE..UNMOUNT_BASE => pick(MOUNT_BASE, &s.mount).map(Action::Mount),
+        UNMOUNT_BASE.. => pick(UNMOUNT_BASE, &s.unmount).map(Action::Unmount),
+        _ => None,
+    }
+}
+
+/// 32x32 icon planes (AND mask, BGRA XOR): a blue disc with a white "N".
+fn icon_planes() -> (Vec<u8>, Vec<u8>) {
+    let mut and = vec![0u8; 32 * 4];
+    let mut xor = vec![0u8; 32 * 32 * 4];
+    for y in 0..32usize {
+        for x in 0..32usize {
+            let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
+            if dx * dx + dy * dy > 15.5 * 15.5 {
+                and[y * 4 + x / 8] |= 0x80 >> (x % 8);
+                continue;
+            }
+            let diagonal = (9..=22).contains(&y) && (x as i32 - (9 + (y as i32 - 9))).abs() <= 1;
+            let letter = (9..=22).contains(&y)
+                && ((9..=11).contains(&x) || (20..=22).contains(&x) || diagonal);
+            let px: [u8; 4] = if letter {
+                [255, 255, 255, 255]
+            } else {
+                [0xEB, 0x63, 0x25, 255]
+            };
+            xor[(y * 32 + x) * 4..][..4].copy_from_slice(&px);
+        }
+    }
+    (and, xor)
+}
+
+// ---------------------------------------------------------------- window thread
+
+#[derive(Clone)]
+struct Ctx {
+    tx: UnboundedSender<Action>,
+    snapshot: Arc<Mutex<Snapshot>>,
+    stopping: Arc<AtomicBool>,
+    taskbar_msg: u32,
+    icon: isize,
+}
+
+thread_local! {
+    static CTX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
+    static MENU_OPEN: Cell<bool> = const { Cell::new(false) };
+}
+
+fn ctx() -> Option<Ctx> {
+    CTX.with(|c| c.borrow().clone())
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+fn icon_data(hwnd: HWND, icon: isize) -> NOTIFYICONDATAW {
+    // SAFETY: NOTIFYICONDATAW is plain data for which all-zero is valid.
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = CALLBACK_MESSAGE;
+    nid.hIcon = icon as _;
+    for (dst, src) in nid.szTip.iter_mut().zip(wide("NetDisk — unidades SFTP")) {
+        *dst = src;
+    }
+    nid
+}
+
+fn add_icon(hwnd: HWND, icon: isize) -> bool {
+    let nid = icon_data(hwnd, icon);
+    // SAFETY: `nid` is fully initialised and outlives the call.
+    unsafe { Shell_NotifyIconW(NIM_ADD, &nid) != 0 }
+}
+
+fn fail(ctx: &Ctx, msg: &str) {
+    let _ = ctx.tx.unbounded_send(Action::Failed(msg.to_string()));
+}
+
+fn run(mut ctx: Ctx, ready: mpsc::Sender<Result<isize, String>>) {
+    let setup = (|| {
+        let (and, xor) = icon_planes();
+        // SAFETY: the planes have the sizes CreateIcon reads for a 32x32 1bpp/32bpp icon.
+        let icon = unsafe { CreateIcon(null_mut(), 32, 32, 1, 32, and.as_ptr(), xor.as_ptr()) };
+        if icon.is_null() {
+            return Err("No se pudo crear el icono de la bandeja.".to_string());
+        }
+        ctx.icon = icon as isize;
+        let msg = wide("TaskbarCreated");
+        // SAFETY: `msg` is NUL-terminated.
+        ctx.taskbar_msg = unsafe { RegisterWindowMessageW(msg.as_ptr()) };
+        if ctx.taskbar_msg == 0 {
+            return Err("No se pudo registrar el aviso de reinicio del Explorador.".to_string());
+        }
+        let class = wide(WINDOW_CLASS);
+        // SAFETY: standard class registration and window creation with valid, live arguments.
+        let (hinst, hwnd) = unsafe {
+            let hinst = GetModuleHandleW(null());
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: null_mut(),
+                hCursor: null_mut(),
+                hbrBackground: null_mut(),
+                lpszMenuName: null(),
+                lpszClassName: class.as_ptr(),
+            };
+            if RegisterClassW(&wc) == 0 {
+                return Err("No se pudo registrar la ventana de la bandeja.".to_string());
+            }
+            CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
+            let title = wide("NetDisk");
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                hinst,
+                null(),
+            );
+            (hinst, hwnd)
+        };
+        let _ = hinst;
+        if hwnd.is_null() {
+            return Err("No se pudo crear la ventana de la bandeja.".to_string());
+        }
+        if !add_icon(hwnd, ctx.icon) {
+            // SAFETY: the window belongs to this thread.
+            unsafe { DestroyWindow(hwnd) };
+            return Err("Windows no permitió añadir el icono a la bandeja.".to_string());
+        }
+        Ok(hwnd as isize)
+    })();
+    let ok = setup.is_ok();
+    let _ = ready.send(setup);
+    if ok {
+        // SAFETY: standard message loop on the thread that owns the window.
+        unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            loop {
+                match GetMessageW(&mut msg, null_mut(), 0, 0) {
+                    0 => break,
+                    -1 => {
+                        fail(&ctx, "Se perdió el icono de la bandeja.");
+                        break;
+                    }
+                    _ => {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+            }
+        }
+        if !ctx.stopping.load(Ordering::SeqCst) {
+            fail(&ctx, "El icono de la bandeja se cerró inesperadamente.");
+        }
+    }
+    // SAFETY: cleanup of resources created above on this thread.
+    unsafe {
+        if ctx.icon != 0 {
+            DestroyIcon(ctx.icon as _);
+        }
+        let class = wide(WINDOW_CLASS);
+        UnregisterClassW(class.as_ptr(), GetModuleHandleW(null()));
+    }
+    CTX.with(|c| *c.borrow_mut() = None);
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // A panic must never unwind across the FFI boundary.
+    std::panic::catch_unwind(|| handle(hwnd, msg, wparam, lparam)).unwrap_or_else(|_| {
+        // SAFETY: default processing of the same message.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    })
+}
+
+fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if let Some(ctx) = ctx() {
+        match msg {
+            CALLBACK_MESSAGE => {
+                match lparam as u32 {
+                    WM_LBUTTONUP => {
+                        let _ = ctx.tx.unbounded_send(Action::Open);
+                    }
+                    WM_RBUTTONUP => show_menu(hwnd, &ctx),
+                    _ => {}
+                }
+                return 0;
+            }
+            WM_CLOSE => {
+                // SAFETY: ends any open menu, then destroys this thread's own window.
+                unsafe {
+                    EndMenu();
+                    DestroyWindow(hwnd);
+                }
+                return 0;
+            }
+            WM_DESTROY => {
+                let nid = icon_data(hwnd, ctx.icon);
+                // SAFETY: removes our icon; ends this thread's message loop.
+                unsafe {
+                    Shell_NotifyIconW(NIM_DELETE, &nid);
+                    PostQuitMessage(0);
+                }
+                return 0;
+            }
+            m if m == ctx.taskbar_msg && m != 0 => {
+                if !add_icon(hwnd, ctx.icon) {
+                    fail(
+                        &ctx,
+                        "No se pudo restaurar el icono de la bandeja tras reiniciar el Explorador.",
+                    );
+                }
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    // SAFETY: default processing for everything not handled above.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn show_menu(hwnd: HWND, ctx: &Ctx) {
+    if MENU_OPEN.with(|m| m.replace(true)) {
+        return;
+    }
+    // The lock is released before the (modal) popup runs.
+    let snap = lock(&ctx.snapshot).clone();
+    let chosen = popup(hwnd, &build_menu(&snap));
+    MENU_OPEN.with(|m| m.set(false));
+    if let Some(action) = chosen.and_then(|id| resolve(&snap, id)) {
+        let _ = ctx.tx.unbounded_send(action);
+    }
+}
+
+fn popup(hwnd: HWND, entries: &[Entry]) -> Option<u32> {
+    // SAFETY: every handle is created and destroyed here on the owning thread; the wide
+    // strings live until the corresponding AppendMenuW call returns.
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return None;
+        }
+        for entry in entries {
+            match entry {
+                Entry::Separator => {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                }
+                Entry::Item { id, text, enabled } => {
+                    let flags = if *enabled {
+                        MF_STRING
+                    } else {
+                        MF_STRING | MF_GRAYED | MF_DISABLED
+                    };
+                    AppendMenuW(menu, flags, *id as usize, wide(text).as_ptr());
+                }
+                Entry::Submenu { text, items } => {
+                    let sub = CreatePopupMenu();
+                    if sub.is_null() {
+                        continue;
+                    }
+                    for (id, t) in items {
+                        AppendMenuW(sub, MF_STRING, *id as usize, wide(t).as_ptr());
+                    }
+                    AppendMenuW(
+                        menu,
+                        MF_STRING | MF_POPUP,
+                        sub as usize,
+                        wide(text).as_ptr(),
+                    );
+                }
+            }
+        }
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            null(),
+        );
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        (cmd > 0).then_some(cmd as u32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snap() -> Snapshot {
+        Snapshot {
+            mount: vec![(3, "Casa & Oficina".into()), (7, "Backup".into())],
+            unmount: vec![(5, "Nube\n\tX".into())],
+            has_mounts: true,
+            can_quit: true,
+        }
+    }
+
+    #[test]
+    fn menu_lists_actions_and_escapes_labels() {
+        let menu = build_menu(&snap());
+        assert_eq!(
+            menu[0],
+            Entry::Item {
+                id: ID_OPEN,
+                text: "Abrir".into(),
+                enabled: true
+            }
+        );
+        assert_eq!(
+            menu[1],
+            Entry::Submenu {
+                text: "Montar".into(),
+                items: vec![
+                    (MOUNT_BASE, "Casa && Oficina".into()),
+                    (MOUNT_BASE + 1, "Backup".into())
+                ],
+            }
+        );
+        assert_eq!(
+            menu[2],
+            Entry::Submenu {
+                text: "Desmontar".into(),
+                items: vec![(UNMOUNT_BASE, "Nube  X".into())]
+            }
+        );
+        assert_eq!(
+            menu[4],
+            Entry::Item {
+                id: ID_QUIT,
+                text: "Desmontar todo y cerrar".into(),
+                enabled: true
+            }
+        );
+    }
+
+    #[test]
+    fn quit_text_and_enabled_follow_snapshot() {
+        let menu = build_menu(&Snapshot::default());
+        assert_eq!(
+            menu[4],
+            Entry::Item {
+                id: ID_QUIT,
+                text: "Cerrar".into(),
+                enabled: false
+            }
+        );
+        // Empty lists are disabled entries without submenu.
+        assert_eq!(
+            menu[1],
+            Entry::Item {
+                id: 0,
+                text: "Montar".into(),
+                enabled: false
+            }
+        );
+        assert_eq!(
+            menu[2],
+            Entry::Item {
+                id: 0,
+                text: "Desmontar".into(),
+                enabled: false
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_maps_only_valid_ids() {
+        let s = snap();
+        assert_eq!(resolve(&s, ID_OPEN), Some(Action::Open));
+        assert_eq!(resolve(&s, ID_QUIT), Some(Action::Quit));
+        assert_eq!(resolve(&s, MOUNT_BASE + 1), Some(Action::Mount(7)));
+        assert_eq!(resolve(&s, UNMOUNT_BASE), Some(Action::Unmount(5)));
+        for bad in [
+            0,
+            3,
+            MOUNT_BASE + 2,
+            UNMOUNT_BASE + 1,
+            UNMOUNT_BASE + 5000,
+            u32::MAX,
+        ] {
+            assert_eq!(resolve(&s, bad), None, "{bad}");
+        }
+        let blocked = Snapshot {
+            can_quit: false,
+            ..s
+        };
+        assert_eq!(resolve(&blocked, ID_QUIT), None);
+        assert_eq!(resolve(&Snapshot::default(), MOUNT_BASE), None);
+    }
+
+    #[test]
+    fn labels_are_bounded_and_never_empty() {
+        assert_eq!(label("  \n "), "(sin nombre)");
+        assert_eq!(label(&"a".repeat(500)).len(), MAX_LABEL);
+    }
+
+    #[test]
+    fn icon_planes_have_expected_size_and_visible_pixels() {
+        let (and, xor) = icon_planes();
+        assert_eq!((and.len(), xor.len()), (128, 4096));
+        assert!(xor.chunks(4).any(|p| p == [255, 255, 255, 255]));
+        assert_eq!(and[0] & 0x80, 0x80); // corner is transparent
+    }
+}

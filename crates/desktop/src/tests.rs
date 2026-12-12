@@ -1,5 +1,6 @@
 use crate::app::*;
 use crate::form::*;
+use crate::tray::Action;
 use netdisk::profile::{Auth, Profile, Store};
 use netdisk::remote::{Mount, MountError, Teardown};
 use std::path::PathBuf;
@@ -85,6 +86,19 @@ fn mounted(index: usize) -> Message {
         index,
         Outcome::Mounted(Guard::new(Box::new(Ends(Teardown::Released)))),
     )
+}
+
+/// "Sí" to the unmount confirmation that is open.
+fn yes(a: &mut App) {
+    let _ = a.update(Message::ConsentYes);
+}
+
+/// Explicit exit with a "Sí" for every disk that is asked about.
+fn quit(a: &mut App) {
+    let _ = a.update(Message::Tray(Action::Quit));
+    while matches!(a.prompt, Some(Prompt::Release { .. })) {
+        yes(a);
+    }
 }
 
 fn pending_mount(app: &App) -> (&Profile, Option<&str>, Option<&str>) {
@@ -268,6 +282,7 @@ fn letter_stays_reserved_while_mounting_after_edit_and_until_unmount_completes()
         "reserved while mounted"
     );
     let _ = a.update(Message::Toggle(0));
+    yes(&mut a);
     assert!(
         !a.free_letters(None).contains(&'P'),
         "reserved while unmounting"
@@ -347,6 +362,7 @@ fn unmount_takes_guard_then_returns_idle() {
     let _ = a.update(Message::Toggle(0));
     let _ = a.update(mounted(0));
     let _ = a.update(Message::Toggle(0));
+    yes(&mut a);
     assert!(matches!(a.pending.as_ref().unwrap().op, Op::Unmount));
     assert!(matches!(&a.slots[0], Slot::Mounted { guard: None, .. }));
     let _ = a.update(Message::Unmounted(0, Teardown::Released));
@@ -478,6 +494,7 @@ fn mounted_app(profiles: &[String]) -> (App, Dir) {
 fn unmount_warns_in_spanish_when_writes_are_uncertain_even_though_the_drive_is_gone() {
     let (mut a, _d) = mounted_app(&[saved("A", 'P')]);
     let _ = a.update(Message::Toggle(0));
+    yes(&mut a);
     let _ = a.update(Message::Unmounted(
         0,
         Teardown::Warning("1 escrituras fallidas".into()),
@@ -497,6 +514,7 @@ fn unmount_warns_in_spanish_when_writes_are_uncertain_even_though_the_drive_is_g
 fn unconfirmed_release_is_an_error_that_is_not_called_success() {
     let (mut a, _d) = mounted_app(&[saved("A", 'P')]);
     let _ = a.update(Message::Toggle(0));
+    yes(&mut a);
     let _ = a.update(Message::Unmounted(0, Teardown::Unconfirmed("hilo".into())));
     let n = a.notice.as_ref().unwrap();
     assert!(n.error && n.text.contains("No se pudo confirmar") && !n.text.contains("Desmontado"));
@@ -507,6 +525,7 @@ fn unconfirmed_release_is_an_error_that_is_not_called_success() {
 fn clean_unmount_is_plain_success() {
     let (mut a, _d) = mounted_app(&[saved("A", 'P')]);
     let _ = a.update(Message::Toggle(0));
+    yes(&mut a);
     let _ = a.update(Message::Unmounted(0, Teardown::Released));
     let n = a.notice.as_ref().unwrap();
     assert!(!n.error && n.text.ends_with("Desmontado"));
@@ -515,7 +534,7 @@ fn clean_unmount_is_plain_success() {
 #[test]
 fn closing_the_window_releases_every_guard_off_the_ui_thread_and_waits_for_results() {
     let (mut a, _d) = mounted_app(&[saved("A", 'P'), saved("B", 'Q')]);
-    let _ = a.update(Message::CloseRequest);
+    quit(&mut a);
     assert!(
         a.slots
             .iter()
@@ -538,7 +557,8 @@ fn closing_the_window_releases_every_guard_off_the_ui_thread_and_waits_for_resul
 fn closing_while_a_mount_is_in_flight_releases_it_when_it_arrives() {
     let (mut a, _d) = app(&[saved("A", 'P')]);
     let _ = a.update(Message::Toggle(0));
-    let _ = a.update(Message::CloseRequest);
+    // Consent was already given; this reaches the defensive path the UI no longer starts.
+    let _ = a.close_request();
     assert!(a.pending.is_some());
     let _ = a.update(mounted(0));
     assert!(
@@ -551,6 +571,7 @@ fn closing_while_a_mount_is_in_flight_releases_it_when_it_arrives() {
 fn unconfirmed_release_keeps_the_letter_reserved_and_never_remounts_blindly() {
     let (mut a, _d) = mounted_app(&[saved("A", 'P')]);
     let _ = a.update(Message::Toggle(0));
+    yes(&mut a);
     let _ = a.update(Message::Unmounted(0, Teardown::Unconfirmed("hilo".into())));
     let _ = a.update(Message::Edit(0));
     let _ = a.update(Message::Letter('Q'));
@@ -570,6 +591,7 @@ fn unconfirmed_release_keeps_the_letter_reserved_and_never_remounts_blindly() {
 fn unconfirmed_release_marks_the_slot_visibly() {
     let (mut a, _d) = mounted_app(&[saved("A", 'P')]);
     let _ = a.update(Message::Toggle(0));
+    yes(&mut a);
     let _ = a.update(Message::Unmounted(0, Teardown::Unconfirmed("hilo".into())));
     assert!(matches!(a.slots[0], Slot::Unconfirmed { .. }));
 }
@@ -577,7 +599,7 @@ fn unconfirmed_release_marks_the_slot_visibly() {
 #[test]
 fn other_operations_cannot_erase_shutdown_warnings_while_closing() {
     let (mut a, _d) = mounted_app(&[saved("A", 'P'), saved("B", 'Q')]);
-    let _ = a.update(Message::CloseRequest);
+    quit(&mut a);
     let _ = a.update(Message::Unmounted(0, Teardown::Warning("w".into())));
     for m in [
         Message::Dismiss,
@@ -605,7 +627,8 @@ fn a_pending_mount_that_fails_or_asks_trust_while_closing_keeps_its_warning() {
         let _ = a.update(Message::Toggle(0));
         let _ = a.update(mounted(0));
         let _ = a.update(Message::Toggle(1));
-        let _ = a.update(Message::CloseRequest);
+        // Consent was already given; this reaches the defensive path the UI no longer starts.
+        let _ = a.close_request();
         let _ = a.update(Message::Finished(1, outcome));
         assert!(a.prompt.is_none());
         let _ = a.update(Message::Unmounted(0, Teardown::Warning("w".into())));
@@ -637,7 +660,8 @@ fn a_successful_mount_while_closing_does_not_erase_an_earlier_unmount_warning() 
     let _ = a.update(Message::Toggle(0));
     let _ = a.update(mounted(0));
     let _ = a.update(Message::Toggle(1));
-    let _ = a.update(Message::CloseRequest);
+    // Consent was already given; this reaches the defensive path the UI no longer starts.
+    let _ = a.close_request();
     let _ = a.update(Message::Unmounted(0, Teardown::Warning("w".into())));
     let _ = a.update(mounted(1));
     let _ = a.update(Message::Unmounted(1, Teardown::Released));
@@ -729,6 +753,7 @@ fn reconnect_releases_the_old_guard_before_a_fresh_mount_with_the_saved_profile(
     let (mut a, _d, lost) = linked(&[saved("A", 'P')], Teardown::Released);
     cut(&mut a, &lost);
     let _ = a.update(Message::Reconnect(0));
+    yes(&mut a);
     // The old guard was handed to a release; nothing is mounted yet.
     assert!(matches!(a.slots[0], Slot::Lost { guard: None, .. }));
     assert!(matches!(
@@ -768,6 +793,7 @@ fn reconnect_asks_again_for_the_password_and_the_host_key_never_reusing_old_ones
     let (mut a, _d, lost) = linked(&[ask("A", 'P')], Teardown::Released);
     cut(&mut a, &lost);
     let _ = a.update(Message::Reconnect(0));
+    yes(&mut a);
     let _ = a.update(Message::Reconnected(0, Teardown::Released));
     assert!(a.pending.is_none(), "must ask first");
     assert!(matches!(&a.prompt, Some(Prompt::Secret { input, .. }) if input.is_empty()));
@@ -793,6 +819,7 @@ fn reconnect_of_a_key_disk_offers_the_optional_passphrase_prompt() {
     let (mut a, _d, lost) = linked(&[keyed("A", 'P')], Teardown::Released);
     cut(&mut a, &lost);
     let _ = a.update(Message::Reconnect(0));
+    yes(&mut a);
     let _ = a.update(Message::Reconnected(0, Teardown::Released));
     assert!(matches!(a.prompt, Some(Prompt::Secret { .. })) && a.pending.is_none());
     let _ = a.update(Message::PromptSubmit);
@@ -804,6 +831,7 @@ fn a_failed_reconnect_is_reported_and_can_be_retried() {
     let (mut a, _d, lost) = linked(&[saved("A", 'P')], Teardown::Released);
     cut(&mut a, &lost);
     let _ = a.update(Message::Reconnect(0));
+    yes(&mut a);
     let _ = a.update(Message::Reconnected(0, Teardown::Released));
     let _ = a.update(Message::Finished(0, Outcome::Failed("sin ruta".into())));
     assert!(matches!(a.slots[0], Slot::Idle) && a.pending.is_none() && a.prompt.is_none());
@@ -823,6 +851,7 @@ fn a_release_warning_during_reconnect_stays_visible_until_the_user_proceeds() {
     let (mut a, _d, lost) = linked(&[saved("A", 'P')], Teardown::Released);
     cut(&mut a, &lost);
     let _ = a.update(Message::Reconnect(0));
+    yes(&mut a);
     let _ = a.update(Message::Reconnected(
         0,
         Teardown::Warning("2 escrituras".into()),
@@ -852,6 +881,7 @@ fn a_warned_drive_can_be_acknowledged_with_desmontar_without_mounting() {
     let (mut a, _d, lost) = linked(&[saved("A", 'P')], Teardown::Released);
     cut(&mut a, &lost);
     let _ = a.update(Message::Reconnect(0));
+    yes(&mut a);
     let _ = a.update(Message::Reconnected(0, Teardown::Warning("x".into())));
     let _ = a.update(Message::Toggle(0));
     assert!(a.pending.is_none() && a.prompt.is_none() && matches!(a.slots[0], Slot::Idle));
@@ -862,6 +892,7 @@ fn an_unconfirmed_reconnect_release_keeps_the_letter_reserved_and_blocks_everyth
     let (mut a, _d, lost) = linked(&[saved("A", 'P')], Teardown::Released);
     cut(&mut a, &lost);
     let _ = a.update(Message::Reconnect(0));
+    yes(&mut a);
     let _ = a.update(Message::Reconnected(
         0,
         Teardown::Unconfirmed("hilo".into()),
@@ -885,6 +916,7 @@ fn desmontar_releases_a_lost_drive_and_reports_the_real_outcome() {
     let (mut a, _d, lost) = linked(&[saved("A", 'P')], Teardown::Released);
     cut(&mut a, &lost);
     let _ = a.update(Message::Toggle(0));
+    yes(&mut a);
     assert!(matches!(
         a.pending,
         Some(Pending {
@@ -909,14 +941,18 @@ fn closing_wins_over_a_reconnect_in_flight_and_nothing_is_remounted() {
     let (mut a, _d, lost) = linked(&[ask("A", 'P')], Teardown::Released);
     cut(&mut a, &lost);
     let _ = a.update(Message::Reconnect(0));
-    let _ = a.update(Message::CloseRequest);
+    yes(&mut a);
+    // Consent was already given; this reaches the defensive path the UI no longer starts.
+    let _ = a.close_request();
     let _ = a.update(Message::Reconnected(0, Teardown::Released));
     assert!(a.pending.is_none() && a.prompt.is_none() && matches!(a.slots[0], Slot::Idle));
     // The same with a mount that needs no prompt.
     let (mut a, _d, lost) = linked(&[saved("A", 'P')], Teardown::Released);
     cut(&mut a, &lost);
     let _ = a.update(Message::Reconnect(0));
-    let _ = a.update(Message::CloseRequest);
+    yes(&mut a);
+    // Consent was already given; this reaches the defensive path the UI no longer starts.
+    let _ = a.close_request();
     let _ = a.update(Message::Reconnected(0, Teardown::Released));
     assert!(a.pending.is_none() && matches!(a.slots[0], Slot::Idle));
 }
@@ -925,7 +961,7 @@ fn closing_wins_over_a_reconnect_in_flight_and_nothing_is_remounted() {
 fn closing_releases_a_lost_drive_and_ignores_reconnect_requests() {
     let (mut a, _d, lost) = linked(&[saved("A", 'P')], Teardown::Released);
     cut(&mut a, &lost);
-    let _ = a.update(Message::CloseRequest);
+    quit(&mut a);
     assert!(matches!(a.slots[0], Slot::Lost { guard: None, .. }));
     let _ = a.update(Message::Reconnect(0));
     assert!(a.pending.is_none());
@@ -938,9 +974,11 @@ fn closing_while_the_reconnect_prompt_is_open_never_mounts() {
     let (mut a, _d, lost) = linked(&[ask("A", 'P')], Teardown::Released);
     cut(&mut a, &lost);
     let _ = a.update(Message::Reconnect(0));
+    yes(&mut a);
     let _ = a.update(Message::Reconnected(0, Teardown::Released));
     assert!(a.prompt.is_some());
-    let _ = a.update(Message::CloseRequest);
+    // Consent was already given; this reaches the defensive path the UI no longer starts.
+    let _ = a.close_request();
     let _ = a.update(Message::PromptSubmit);
     assert!(a.prompt.is_none() && a.pending.is_none());
 }
@@ -957,6 +995,7 @@ fn stale_and_conflicting_reconnect_events_change_nothing() {
     assert!(matches!(a.slots[1], Slot::Idle));
     // A drive that is being unmounted is not marked lost by a late tick.
     let _ = a.update(Message::Toggle(0));
+    yes(&mut a);
     cut(&mut a, &lost);
     assert!(matches!(a.slots[0], Slot::Mounted { guard: None, .. }));
     let _ = a.update(Message::Unmounted(0, Teardown::Released));
@@ -970,6 +1009,7 @@ fn another_drive_cannot_start_while_a_reconnect_is_pending() {
     let (mut a, _d, lost) = linked(&[saved("A", 'P'), saved("B", 'Q')], Teardown::Released);
     cut(&mut a, &lost);
     let _ = a.update(Message::Reconnect(0));
+    yes(&mut a);
     let _ = a.update(Message::Toggle(1));
     assert!(matches!(
         a.pending,
@@ -1005,7 +1045,7 @@ fn closing_waits_for_every_lost_drive_still_releasing_and_keeps_their_warnings()
         f.store(true, Ordering::SeqCst);
     }
     let _ = a.update(Message::Tick);
-    let _ = a.update(Message::CloseRequest);
+    quit(&mut a);
     assert!(a.closing, "two lost drives are still releasing");
     let _ = a.update(Message::Unmounted(0, Teardown::Warning("uno".into())));
     assert!(a.closing, "one lost drive is still releasing");
@@ -1026,8 +1066,9 @@ fn an_acknowledged_lost_drive_does_not_hold_closing_back() {
     let (mut a, _d, lost) = linked(&[saved("A", 'P')], Teardown::Released);
     cut(&mut a, &lost);
     let _ = a.update(Message::Reconnect(0));
+    yes(&mut a);
     let _ = a.update(Message::Reconnected(0, Teardown::Warning("x".into())));
-    let _ = a.update(Message::CloseRequest);
+    quit(&mut a);
     assert!(!a.closing, "nothing is left to release");
 }
 
@@ -1037,6 +1078,7 @@ fn a_stale_reconnect_result_never_touches_another_operation_on_the_same_disk() {
     cut(&mut a, &lost);
     // Desmontar is in flight; a reconnect result nobody waits for must be ignored.
     let _ = a.update(Message::Toggle(0));
+    yes(&mut a);
     let _ = a.update(Message::Reconnected(0, Teardown::Released));
     assert!(matches!(
         a.pending,
@@ -1055,6 +1097,7 @@ fn a_stale_unmount_result_does_not_clear_a_pending_remount() {
     let (mut a, _d, lost) = linked(&[saved("A", 'P')], Teardown::Released);
     cut(&mut a, &lost);
     let _ = a.update(Message::Reconnect(0));
+    yes(&mut a);
     let _ = a.update(Message::Reconnected(0, Teardown::Released));
     assert!(is_pending_mount(&a));
     let _ = a.update(Message::Unmounted(0, Teardown::Released));
@@ -1066,6 +1109,7 @@ fn the_release_warning_stays_on_the_slot_after_the_banner_is_replaced() {
     let (mut a, _d, lost) = linked(&[saved("A", 'P'), saved("B", 'Q')], Teardown::Released);
     cut(&mut a, &lost);
     let _ = a.update(Message::Reconnect(0));
+    yes(&mut a);
     let _ = a.update(Message::Reconnected(
         0,
         Teardown::Warning("3 escrituras".into()),
@@ -1083,6 +1127,7 @@ fn the_release_warning_stays_on_the_slot_after_the_banner_is_replaced() {
 fn a_later_disconnect_keeps_an_earlier_unmount_warning_on_screen() {
     let (mut a, _d, flags) = linked_all(&[saved("A", 'P'), saved("B", 'Q')]);
     let _ = a.update(Message::Toggle(0));
+    yes(&mut a);
     let _ = a.update(Message::Unmounted(
         0,
         Teardown::Warning("datos de A".into()),
@@ -1097,4 +1142,442 @@ fn a_later_disconnect_keeps_an_earlier_unmount_warning_on_screen() {
     let before = n.text.clone();
     let _ = a.update(Message::Tick);
     assert_eq!(a.notice.as_ref().unwrap().text, before);
+}
+
+// ---- notification area and unmount consent (S3, S4) ----
+
+fn asking(a: &App) -> Option<(Purpose, usize)> {
+    match &a.prompt {
+        Some(Prompt::Release {
+            purpose,
+            disks,
+            asked,
+        }) => Some((*purpose, disks[*asked])),
+        _ => None,
+    }
+}
+
+fn guards_kept(a: &App) -> bool {
+    a.slots.iter().all(|s| {
+        matches!(
+            s,
+            Slot::Mounted { guard: Some(_), .. } | Slot::Lost { guard: Some(_), .. }
+        )
+    })
+}
+
+fn tray(a: &mut App, action: Action) {
+    let _ = a.update(Message::Tray(action));
+}
+
+#[test]
+fn x_hides_the_window_and_releases_nothing() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P')]);
+    a.tray_ready = true;
+    let _ = a.update(Message::CloseRequest);
+    assert!(a.hidden && !a.closing && a.prompt.is_none() && a.pending.is_none());
+    assert!(guards_kept(&a), "the session and its mounts stay");
+}
+
+#[test]
+fn x_hides_even_with_a_password_prompt_open_and_discards_the_secret() {
+    let (mut a, _d) = app(&[ask("A", 'P')]);
+    a.tray_ready = true;
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(Message::PromptInput(Secret::new("secreta")));
+    let _ = a.update(Message::CloseRequest);
+    assert!(a.hidden && a.prompt.is_none() && a.pending.is_none());
+    assert!(matches!(a.slots[0], Slot::Idle));
+    let _ = a.update(Message::PromptSubmit);
+    assert!(a.pending.is_none(), "the discarded password is never used");
+}
+
+#[test]
+fn x_over_a_trust_prompt_declines_it_without_reopening_the_window() {
+    let (mut a, _d) = app(&[saved("A", 'P')]);
+    a.tray_ready = true;
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(Message::Finished(0, Outcome::Trust("SHA256:z".into())));
+    let _ = a.update(Message::CloseRequest);
+    assert!(a.hidden && a.prompt.is_none() && a.pending.is_none());
+    assert!(matches!(a.slots[0], Slot::Idle));
+    let _ = a.update(Message::TrustAccept);
+    assert!(a.pending.is_none(), "a later Confiar never mounts");
+    assert!(
+        a.notice.as_ref().is_some_and(|n| n.error),
+        "declined like No"
+    );
+}
+
+#[test]
+fn x_over_a_release_confirmation_cancels_it_and_a_stale_yes_releases_nothing() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P')]);
+    a.tray_ready = true;
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(Message::CloseRequest);
+    assert!(a.hidden && a.prompt.is_none() && a.pending.is_none() && !a.closing);
+    assert!(guards_kept(&a));
+    yes(&mut a);
+    assert!(a.pending.is_none() && guards_kept(&a));
+    assert!(!a.free_letters(None).contains(&'P'));
+}
+
+#[test]
+fn x_over_a_multi_disk_exit_confirmation_cancels_all_of_it() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P'), saved("B", 'Q')]);
+    a.tray_ready = true;
+    tray(&mut a, Action::Quit);
+    yes(&mut a);
+    assert_eq!(asking(&a), Some((Purpose::Quit, 1)));
+    let _ = a.update(Message::CloseRequest);
+    assert!(a.hidden && a.prompt.is_none() && !a.closing && a.pending.is_none());
+    assert!(guards_kept(&a));
+    yes(&mut a);
+    assert!(a.pending.is_none() && !a.closing && guards_kept(&a));
+}
+
+#[test]
+fn x_without_a_working_tray_is_an_explicit_quit_that_asks_first() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P')]);
+    let _ = a.update(Message::CloseRequest);
+    assert!(!a.hidden && !a.closing && guards_kept(&a));
+    assert_eq!(asking(&a), Some((Purpose::Quit, 0)));
+}
+
+#[test]
+fn a_tray_that_fails_to_start_leaves_the_x_as_a_safe_exit_with_a_visible_error() {
+    let (a, _d) = mounted_app(&[saved("A", 'P')]);
+    let (mut a, _task) = a.with_tray(Err("sin explorador".into()));
+    assert!(!a.tray_ready);
+    let n = a.notice.as_ref().unwrap();
+    assert!(n.error && n.text.contains("sin explorador") && n.text.contains("Cerrar la ventana"));
+    let _ = a.update(Message::CloseRequest);
+    assert!(!a.hidden && asking(&a) == Some((Purpose::Quit, 0)));
+}
+
+#[test]
+fn a_tray_that_dies_later_brings_the_window_back_and_stops_hiding() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P')]);
+    a.tray_ready = true;
+    let _ = a.update(Message::CloseRequest);
+    tray(&mut a, Action::Failed("cerrada".into()));
+    assert!(!a.hidden && !a.tray_ready);
+    assert!(
+        a.notice
+            .as_ref()
+            .is_some_and(|n| n.error && n.text.contains("cerrada"))
+    );
+    let _ = a.update(Message::CloseRequest);
+    assert!(!a.hidden && asking(&a).is_some());
+}
+
+#[test]
+fn tray_open_shows_the_window_again() {
+    let (mut a, _d) = app(&[saved("A", 'P')]);
+    a.tray_ready = true;
+    let _ = a.update(Message::CloseRequest);
+    assert!(a.hidden);
+    tray(&mut a, Action::Open);
+    assert!(!a.hidden);
+}
+
+#[test]
+fn the_tray_only_offers_actions_that_can_run_with_the_mounted_letter() {
+    let (mut a, _d, lost) = linked(
+        &[saved("A", 'P'), saved("B", 'Q'), saved("C", 'R')],
+        Teardown::Released,
+    );
+    let _ = a.update(Message::Toggle(1));
+    let _ = a.update(mounted(1));
+    cut(&mut a, &lost);
+    assert!(matches!(a.slots[0], Slot::Lost { .. }));
+    // Editing the letter of a mounted disk must not change what the menu shows.
+    let _ = a.update(Message::Edit(1));
+    let _ = a.update(Message::Letter('Z'));
+    let _ = a.update(Message::Submit);
+    let s = a.snapshot();
+    assert_eq!(s.mount, vec![(2, "C (R:)".to_string())]);
+    assert_eq!(
+        s.unmount,
+        vec![(0, "A (P:)".to_string()), (1, "B (Q:)".to_string())]
+    );
+    assert!(s.has_mounts && s.can_quit);
+    assert_eq!(a.published.as_ref(), Some(&s));
+}
+
+#[test]
+fn an_empty_session_offers_close_without_unmounting() {
+    let (a, _d) = app(&[saved("A", 'P')]);
+    let s = a.snapshot();
+    assert_eq!(
+        (s.mount.len(), s.unmount.len(), s.has_mounts, s.can_quit),
+        (1, 0, false, true)
+    );
+}
+
+#[test]
+fn the_tray_offers_nothing_while_busy_or_asking() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P'), saved("B", 'Q')]);
+    let _ = a.update(Message::Toggle(0));
+    let busy = a.snapshot();
+    assert_eq!(asking(&a), Some((Purpose::Unmount, 0)));
+    assert!(
+        (busy.mount.is_empty() && busy.unmount.is_empty()) && !busy.can_quit && busy.has_mounts
+    );
+    let _ = a.update(Message::PromptCancel);
+    assert_eq!(a.snapshot().unmount.len(), 2);
+    let _ = a.update(Message::Toggle(0));
+    yes(&mut a);
+    let s = a.snapshot();
+    assert!(a.pending.is_some() && s.unmount.is_empty() && !s.can_quit);
+    let _ = a.update(Message::Unmounted(0, Teardown::Released));
+    let s = a.snapshot();
+    assert_eq!((s.mount.len(), s.unmount.len(), s.can_quit), (1, 1, true));
+}
+
+#[test]
+fn the_panel_asks_before_unmounting_and_no_changes_nothing() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P')]);
+    let _ = a.update(Message::Toggle(0));
+    assert_eq!(asking(&a), Some((Purpose::Unmount, 0)));
+    assert!(guards_kept(&a) && a.pending.is_none());
+    let _ = a.update(Message::PromptCancel);
+    assert!(a.prompt.is_none() && guards_kept(&a) && a.pending.is_none());
+    assert!(!a.free_letters(None).contains(&'P'));
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(Message::Escape);
+    assert!(a.prompt.is_none() && guards_kept(&a) && a.pending.is_none());
+    assert!(a.notice.as_ref().is_none_or(|n| !n.error));
+}
+
+#[test]
+fn the_panel_unmounts_only_after_yes() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P')]);
+    let _ = a.update(Message::Toggle(0));
+    yes(&mut a);
+    assert!(a.prompt.is_none() && matches!(a.pending.as_ref().unwrap().op, Op::Unmount));
+    assert!(matches!(a.slots[0], Slot::Mounted { guard: None, .. }));
+}
+
+#[test]
+fn the_tray_asks_before_unmounting_with_the_same_flow() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P'), saved("B", 'Q')]);
+    a.tray_ready = true;
+    let _ = a.update(Message::CloseRequest);
+    tray(&mut a, Action::Unmount(1));
+    assert!(!a.hidden, "the confirmation needs the panel");
+    assert_eq!(asking(&a), Some((Purpose::Unmount, 1)));
+    assert!(guards_kept(&a) && a.pending.is_none());
+    let _ = a.update(Message::PromptCancel);
+    assert!(guards_kept(&a) && a.pending.is_none());
+    tray(&mut a, Action::Unmount(1));
+    yes(&mut a);
+    assert!(matches!(a.slots[1], Slot::Mounted { guard: None, .. }));
+    assert!(matches!(a.slots[0], Slot::Mounted { guard: Some(_), .. }));
+}
+
+#[test]
+fn stale_tray_choices_are_revalidated_and_never_become_the_opposite_action() {
+    let (mut a, _d) = app(&[saved("A", 'P'), saved("B", 'Q')]);
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(mounted(0));
+    // Mount of a disk that is already mounted: nothing, in particular no unmount.
+    tray(&mut a, Action::Mount(0));
+    assert!(
+        a.prompt.is_none()
+            && a.pending.is_none()
+            && matches!(a.slots[0], Slot::Mounted { guard: Some(_), .. })
+    );
+    // Unmount of an idle disk: nothing, in particular no mount.
+    tray(&mut a, Action::Unmount(1));
+    tray(&mut a, Action::Unmount(9));
+    tray(&mut a, Action::Mount(9));
+    assert!(a.prompt.is_none() && a.pending.is_none() && matches!(a.slots[1], Slot::Idle));
+    // While busy a menu choice cannot start anything either.
+    tray(&mut a, Action::Mount(1));
+    assert!(is_pending_mount(&a));
+    tray(&mut a, Action::Unmount(0));
+    assert!(a.prompt.is_none() && matches!(a.slots[0], Slot::Mounted { guard: Some(_), .. }));
+}
+
+#[test]
+fn a_tray_mount_asks_for_secrets_in_the_panel() {
+    let (mut a, _d) = app(&[ask("A", 'P')]);
+    a.tray_ready = true;
+    let _ = a.update(Message::CloseRequest);
+    tray(&mut a, Action::Mount(0));
+    assert!(matches!(a.prompt, Some(Prompt::Secret { .. })) && a.pending.is_none());
+    assert!(!a.hidden);
+}
+
+#[test]
+fn an_error_while_hidden_brings_the_window_back_but_a_success_does_not() {
+    let (mut a, _d, lost) = linked(&[saved("A", 'P'), saved("B", 'Q')], Teardown::Released);
+    a.tray_ready = true;
+    let _ = a.update(Message::CloseRequest);
+    tray(&mut a, Action::Mount(1));
+    let _ = a.update(mounted(1));
+    assert!(a.hidden, "a plain Montado stays quiet");
+    cut(&mut a, &lost);
+    assert!(!a.hidden && a.notice.as_ref().unwrap().error);
+}
+
+#[test]
+fn quitting_with_nothing_mounted_exits_without_asking() {
+    let (mut a, _d) = app(&[saved("A", 'P')]);
+    tray(&mut a, Action::Quit);
+    assert!(a.prompt.is_none() && !a.closing, "settled straight to exit");
+}
+
+#[test]
+fn quitting_asks_about_each_disk_and_releases_nothing_until_all_said_yes() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P'), saved("B", 'Q'), saved("C", 'R')]);
+    tray(&mut a, Action::Quit);
+    assert_eq!(asking(&a), Some((Purpose::Quit, 0)));
+    yes(&mut a);
+    assert_eq!(asking(&a), Some((Purpose::Quit, 1)));
+    yes(&mut a);
+    assert_eq!(asking(&a), Some((Purpose::Quit, 2)));
+    assert!(guards_kept(&a) && !a.closing && a.pending.is_none());
+    yes(&mut a);
+    assert!(a.prompt.is_none() && a.closing);
+    assert!(
+        a.slots
+            .iter()
+            .all(|s| matches!(s, Slot::Mounted { guard: None, .. }))
+    );
+}
+
+#[test]
+fn a_no_while_quitting_cancels_everything_and_leaves_every_disk() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P'), saved("B", 'Q')]);
+    tray(&mut a, Action::Quit);
+    yes(&mut a);
+    let _ = a.update(Message::PromptCancel);
+    assert!(a.prompt.is_none() && !a.closing && a.pending.is_none() && guards_kept(&a));
+    assert!(!a.free_letters(None).contains(&'P') && !a.free_letters(None).contains(&'Q'));
+    // Escape at the first question does the same.
+    tray(&mut a, Action::Quit);
+    let _ = a.update(Message::Escape);
+    assert!(a.prompt.is_none() && !a.closing && guards_kept(&a));
+}
+
+#[test]
+fn quit_is_ignored_while_mounting_or_asking_and_says_why() {
+    let (mut a, _d) = app(&[saved("A", 'P'), ask("B", 'Q')]);
+    let _ = a.update(Message::Toggle(0));
+    tray(&mut a, Action::Quit);
+    assert!(is_pending_mount(&a) && !a.closing && a.prompt.is_none());
+    assert!(
+        a.notice
+            .as_ref()
+            .is_some_and(|n| n.error && n.text.contains("Espera"))
+    );
+    let _ = a.update(mounted(0));
+    let _ = a.update(Message::Toggle(1));
+    assert!(matches!(a.prompt, Some(Prompt::Secret { .. })));
+    tray(&mut a, Action::Quit);
+    assert!(
+        matches!(a.prompt, Some(Prompt::Secret { .. })) && !a.closing && guards_kept_for(&a, 0)
+    );
+}
+
+fn guards_kept_for(a: &App, i: usize) -> bool {
+    matches!(a.slots[i], Slot::Mounted { guard: Some(_), .. })
+}
+
+#[test]
+fn quitting_keeps_the_release_warnings_and_the_window() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P')]);
+    quit(&mut a);
+    let _ = a.update(Message::Unmounted(0, Teardown::Warning("w".into())));
+    assert!(
+        !a.closing
+            && a.notice
+                .as_ref()
+                .is_some_and(|n| n.error && n.text.contains("(w)"))
+    );
+}
+
+#[test]
+fn reconnect_is_an_unmount_and_asks_first() {
+    let (mut a, _d, lost) = linked(&[saved("A", 'P')], Teardown::Released);
+    cut(&mut a, &lost);
+    let _ = a.update(Message::Reconnect(0));
+    assert_eq!(asking(&a), Some((Purpose::Reconnect, 0)));
+    assert!(guards_kept(&a) && a.pending.is_none());
+    let _ = a.update(Message::PromptCancel);
+    assert!(a.prompt.is_none() && guards_kept(&a) && a.pending.is_none());
+    assert!(!a.free_letters(None).contains(&'P'));
+    let _ = a.update(Message::Reconnect(0));
+    yes(&mut a);
+    assert!(matches!(a.pending.as_ref().unwrap().op, Op::Reconnect));
+}
+
+#[test]
+fn yes_without_a_confirmation_changes_nothing_and_keeps_other_prompts() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P'), ask("B", 'Q')]);
+    yes(&mut a);
+    assert!(a.pending.is_none() && guards_kept_for(&a, 0));
+    let _ = a.update(Message::Toggle(1));
+    yes(&mut a);
+    let _ = a.update(Message::PromptSubmit);
+    assert!(
+        matches!(a.prompt, Some(Prompt::Secret { .. })),
+        "empty Ask password stays"
+    );
+    let _ = a.update(Message::PromptCancel);
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(Message::PromptSubmit);
+    let _ = a.update(Message::TrustAccept);
+    assert_eq!(
+        asking(&a),
+        Some((Purpose::Unmount, 0)),
+        "other prompts' answers never decide it"
+    );
+}
+
+// ---- mountable letters ----
+
+fn bit(letter: char) -> u32 {
+    1 << (letter as u32 - 'A' as u32)
+}
+
+#[test]
+fn the_tray_does_not_offer_a_letter_windows_already_uses() {
+    let (mut a, _d) = app(&[saved("A", 'P'), saved("B", 'Q')]);
+    a.drives = || bit('P') | bit('C');
+    assert_eq!(a.snapshot().mount, vec![(1, "B (Q:)".to_string())]);
+    a.drives = || 0;
+    assert_eq!(a.snapshot().mount.len(), 2);
+}
+
+#[test]
+fn the_tray_does_not_offer_a_letter_held_by_another_active_mapping() {
+    let (mut a, _d) = app(&[saved("A", 'P'), saved("B", 'Q')]);
+    a.drives = || 0;
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(mounted(0));
+    // Disk 0's active mapping sits on the letter disk 1 has saved (defensive: the editor
+    // refuses this, but the menu must never trust that).
+    if let Slot::Mounted { profile, .. } = &mut a.slots[0] {
+        profile.letter = 'Q';
+    }
+    assert!(
+        a.snapshot().mount.is_empty(),
+        "Q: belongs to the mounted disk 0"
+    );
+    tray(&mut a, Action::Mount(1));
+    assert!(a.pending.is_none() && a.prompt.is_none());
+}
+
+#[test]
+fn a_tray_mount_is_revalidated_against_the_drives_in_use_now() {
+    let (mut a, _d) = app(&[saved("A", 'P')]);
+    a.drives = || bit('P');
+    tray(&mut a, Action::Mount(0));
+    assert!(a.pending.is_none() && matches!(a.slots[0], Slot::Idle));
+    a.drives = || 0;
+    tray(&mut a, Action::Mount(0));
+    assert!(is_pending_mount(&a));
 }

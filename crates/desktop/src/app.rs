@@ -2,7 +2,8 @@
 //! effects are the `Task`s returned by `update`, which tests never run.
 
 use crate::form::{Field, Form, LETTERS, Method};
-use iced::futures::channel::oneshot;
+use crate::tray::{Action, Snapshot, Tray};
+use iced::futures::channel::{mpsc::UnboundedReceiver, oneshot};
 use iced::widget::text_input;
 use iced::{Subscription, Task, keyboard, window};
 use netdisk::profile::{Auth, Profile, Store};
@@ -93,8 +94,12 @@ pub enum Message {
     Reconnected(usize, Teardown),
     /// A mount nobody was waiting for ended; it never owned a slot.
     Orphan(Teardown),
-    /// The window asked to close; mounts are released before exiting.
+    /// The window's X: hides the window to the notification area (or, without a
+    /// working tray, asks to quit). It never releases anything by itself.
     CloseRequest,
+    /// "Sí" in the unmount confirmation for the disk being asked about.
+    ConsentYes,
+    Tray(Action),
     Dismiss,
     Escape,
     Focus(bool),
@@ -152,7 +157,21 @@ pub struct Pending {
     pub op: Op,
 }
 
+/// Why a mounted disk is about to be released; every one needs the user's consent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    Unmount,
+    Reconnect,
+    Quit,
+}
+
 pub enum Prompt {
+    /// Asks about `disks[asked]`; nothing is released until every disk said yes.
+    Release {
+        purpose: Purpose,
+        disks: Vec<usize>,
+        asked: usize,
+    },
     /// Password for `Auth::Ask`, optional passphrase for `Auth::Key`.
     Secret {
         index: usize,
@@ -194,6 +213,17 @@ pub struct App {
     pub(crate) closing: bool,
     /// A release during closing ended with a warning: stay open to show it.
     close_warned: bool,
+    tray: Option<Tray>,
+    /// The tray works, so the X may hide the window without stranding the app.
+    pub(crate) tray_ready: bool,
+    /// The window is hidden in the notification area.
+    pub(crate) hidden: bool,
+    /// Counts error notices so a new one can bring a hidden window back.
+    notice_seq: u64,
+    /// Last snapshot given to the tray, to publish only changes.
+    pub(crate) published: Option<Snapshot>,
+    /// Windows' bitmap of letters in use (bit 0 is `A:`); tests supply their own.
+    pub(crate) drives: fn() -> u32,
 }
 
 impl App {
@@ -210,11 +240,115 @@ impl App {
             notice: None,
             closing: false,
             close_warned: false,
+            tray: None,
+            tray_ready: false,
+            hidden: false,
+            notice_seq: 0,
+            published: None,
+            drives: logical_drives,
         };
         if !app.slots.is_empty() {
             app.open(0);
         }
         app
+    }
+
+    /// Attaches the notification-area icon, or explains why the X will quit instead.
+    pub(crate) fn with_tray(
+        mut self,
+        started: Result<(Tray, UnboundedReceiver<Action>), String>,
+    ) -> (Self, Task<Message>) {
+        match started {
+            Ok((tray, actions)) => {
+                self.tray = Some(tray);
+                self.tray_ready = true;
+                self.sync_tray();
+                (self, Task::run(actions, Message::Tray))
+            }
+            Err(why) => {
+                self.fail(format!(
+                    "No se pudo crear el icono de la bandeja del sistema ({why}). Cerrar la ventana saldrá de NetDisk, pidiendo confirmación antes de desmontar."
+                ));
+                (self, Task::none())
+            }
+        }
+    }
+
+    /// What the tray menu offers right now: only actions that can run.
+    pub(crate) fn snapshot(&self) -> Snapshot {
+        let idle = !self.closing && self.pending.is_none() && self.prompt.is_none();
+        let label = |p: &Profile| format!("{} ({}:)", p.name, p.letter);
+        let used = (self.drives)();
+        let mut snapshot = Snapshot {
+            has_mounts: (0..self.slots.len()).any(|i| self.holds_guard(i)),
+            can_quit: idle,
+            ..Snapshot::default()
+        };
+        if !idle {
+            return snapshot;
+        }
+        for (i, slot) in self.slots.iter().enumerate() {
+            match slot {
+                Slot::Idle => {
+                    if let (Some(p), true) = (self.store.profiles().get(i), self.mountable(i, used))
+                    {
+                        snapshot.mount.push((i, label(p)));
+                    }
+                }
+                // The letter shown is the mounted one, not whatever was edited since.
+                Slot::Mounted {
+                    profile,
+                    guard: Some(_),
+                }
+                | Slot::Lost {
+                    profile,
+                    guard: Some(_),
+                    ..
+                } => snapshot.unmount.push((i, label(profile))),
+                _ => {}
+            }
+        }
+        snapshot
+    }
+
+    fn sync_tray(&mut self) {
+        let snapshot = self.snapshot();
+        if self.published.as_ref() == Some(&snapshot) {
+            return;
+        }
+        if let Some(tray) = &self.tray {
+            tray.publish(snapshot.clone());
+        }
+        self.published = Some(snapshot);
+    }
+
+    /// An idle disk whose letter is neither used by Windows (`used`) nor held by another
+    /// active mapping. Advisory only: the mount itself, through WinFsp, stays the authority.
+    fn mountable(&self, i: usize, used: u32) -> bool {
+        let Some(p) = self.store.profiles().get(i) else {
+            return false;
+        };
+        let held = (self.slots.iter().enumerate())
+            .any(|(j, s)| j != i && s.claimed_letter() == Some(p.letter));
+        matches!(self.slots.get(i), Some(Slot::Idle))
+            && p.letter.is_ascii_uppercase()
+            && used >> (p.letter as u32 - 'A' as u32) & 1 == 0
+            && !held
+    }
+
+    fn holds_guard(&self, i: usize) -> bool {
+        matches!(
+            self.slots.get(i),
+            Some(Slot::Mounted { guard: Some(_), .. } | Slot::Lost { guard: Some(_), .. })
+        )
+    }
+
+    /// The profile a disk was actually mounted with.
+    pub(crate) fn mounted_profile(&self, i: usize) -> Option<&Profile> {
+        match self.slots.get(i)? {
+            Slot::Mounted { profile, .. } | Slot::Lost { profile, .. } => Some(profile),
+            _ => None,
+        }
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -277,6 +411,7 @@ impl App {
     }
 
     fn fail(&mut self, text: impl Into<String>) {
+        self.notice_seq += 1;
         self.notice = Some(Notice {
             text: text.into(),
             error: true,
@@ -284,6 +419,19 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let errors = self.notice_seq;
+        let hiding = matches!(message, Message::CloseRequest);
+        let task = self.step(message);
+        self.sync_tray();
+        // A hidden window comes back when it needs the user: a prompt or a new error.
+        // Hiding on purpose never pops back up for the notice its own cancellation made.
+        if self.hidden && !hiding && (self.prompt.is_some() || self.notice_seq != errors) {
+            return Task::batch([task, self.show()]);
+        }
+        task
+    }
+
+    fn step(&mut self, message: Message) -> Task<Message> {
         // While closing, nothing may replace the notices about how mounts ended.
         if self.closing
             && matches!(
@@ -358,7 +506,9 @@ impl App {
             Message::Reconnect(i) => return self.reconnect(i),
             Message::Reconnected(i, teardown) => return self.reconnected(i, teardown),
             Message::Orphan(teardown) => self.orphan(teardown),
-            Message::CloseRequest => return self.close_request(),
+            Message::CloseRequest => return self.close_window(),
+            Message::ConsentYes => return self.consent_yes(),
+            Message::Tray(action) => return self.tray_action(action),
             Message::Dismiss => self.notice = None,
             Message::Focus(next) => {
                 return if next {
@@ -451,15 +601,9 @@ impl App {
             self.slots[i] = Slot::Idle;
             return Task::none();
         }
-        if let Slot::Mounted { guard, .. } | Slot::Lost { guard, .. } = &mut self.slots[i] {
-            let Some(guard) = guard.take() else {
-                return Task::none();
-            };
-            self.pending = Some(Pending {
-                index: i,
-                op: Op::Unmount,
-            });
-            return Task::perform(release(guard), move |t| Message::Unmounted(i, t));
+        if self.holds_guard(i) {
+            self.ask_release(Purpose::Unmount, vec![i]);
+            return Task::none();
         }
         let profile = self.store.profiles()[i].clone();
         if matches!(profile.auth, Auth::Saved(_)) {
@@ -474,13 +618,16 @@ impl App {
     }
 
     fn submit_prompt(&mut self) -> Task<Message> {
-        let Some(Prompt::Secret {
-            index,
-            profile,
-            input,
-        }) = self.prompt.take()
-        else {
-            return Task::none();
+        let (index, profile, input) = match self.prompt.take() {
+            Some(Prompt::Secret {
+                index,
+                profile,
+                input,
+            }) => (index, profile, input),
+            other => {
+                self.prompt = other;
+                return Task::none();
+            }
         };
         if input.is_empty() && matches!(profile.auth, Auth::Ask) {
             self.prompt = Some(Prompt::Secret {
@@ -512,6 +659,134 @@ impl App {
     fn cancel_prompt(&mut self) {
         if matches!(self.prompt.take(), Some(Prompt::Trust { .. })) {
             self.fail("No se montó el disco: la huella del servidor no fue aceptada.");
+        }
+    }
+
+    /// The one place that asks before releasing a mounted disk, whatever its origin.
+    fn ask_release(&mut self, purpose: Purpose, disks: Vec<usize>) {
+        if self.closing || self.pending.is_some() || self.prompt.is_some() || disks.is_empty() {
+            return;
+        }
+        self.prompt = Some(Prompt::Release {
+            purpose,
+            disks,
+            asked: 0,
+        });
+    }
+
+    /// "Sí": next disk to ask about, or, once all agreed, the release itself.
+    fn consent_yes(&mut self) -> Task<Message> {
+        let Some(Prompt::Release {
+            purpose,
+            disks,
+            mut asked,
+        }) = self.prompt.take_if(|p| matches!(p, Prompt::Release { .. }))
+        else {
+            return Task::none();
+        };
+        asked += 1;
+        while asked < disks.len() && !self.holds_guard(disks[asked]) {
+            asked += 1;
+        }
+        if asked < disks.len() {
+            self.prompt = Some(Prompt::Release {
+                purpose,
+                disks,
+                asked,
+            });
+            return Task::none();
+        }
+        match purpose {
+            Purpose::Quit => self.close_request(),
+            Purpose::Unmount => self.release_for(disks[0], Op::Unmount),
+            Purpose::Reconnect => self.release_for(disks[0], Op::Reconnect),
+        }
+    }
+
+    /// Takes the guard of disk `i` out and releases it off the UI thread.
+    fn release_for(&mut self, i: usize, op: Op) -> Task<Message> {
+        let Some(Slot::Mounted { guard, .. } | Slot::Lost { guard, .. }) = self.slots.get_mut(i)
+        else {
+            return Task::none();
+        };
+        let Some(guard) = guard.take() else {
+            return Task::none();
+        };
+        let reconnect = matches!(op, Op::Reconnect);
+        self.pending = Some(Pending { index: i, op });
+        Task::perform(release(guard), move |t| {
+            if reconnect {
+                Message::Reconnected(i, t)
+            } else {
+                Message::Unmounted(i, t)
+            }
+        })
+    }
+
+    /// The X: a hidden app keeps its session; only an explicit Quit ends it.
+    fn close_window(&mut self) -> Task<Message> {
+        if self.closing {
+            return Task::none();
+        }
+        if !self.tray_ready {
+            return self.quit();
+        }
+        // The X always hides: an open prompt is declined like No, releasing nothing.
+        self.cancel_prompt();
+        self.hidden = true;
+        window::get_oldest().and_then(|id| window::change_mode(id, window::Mode::Hidden))
+    }
+
+    fn show(&mut self) -> Task<Message> {
+        self.hidden = false;
+        window::get_oldest().and_then(|id| {
+            Task::batch([
+                window::change_mode(id, window::Mode::Windowed),
+                window::minimize(id, false),
+                window::gain_focus(id),
+            ])
+        })
+    }
+
+    /// Explicit exit: nothing mounted exits at once; otherwise every disk is asked about
+    /// and nothing is released until all of them said yes.
+    fn quit(&mut self) -> Task<Message> {
+        if self.closing || self.prompt.is_some() {
+            return Task::none();
+        }
+        if self.pending.is_some() {
+            self.fail("Espera a que termine la operación en curso antes de salir de NetDisk.");
+            return Task::none();
+        }
+        let disks: Vec<usize> = (0..self.slots.len())
+            .filter(|&i| self.holds_guard(i))
+            .collect();
+        if disks.is_empty() {
+            return self.close_request();
+        }
+        self.ask_release(Purpose::Quit, disks);
+        Task::none()
+    }
+
+    /// Menu choices may be stale: each is revalidated and never turns into the opposite action.
+    fn tray_action(&mut self, action: Action) -> Task<Message> {
+        match action {
+            Action::Open => self.show(),
+            Action::Quit => self.quit(),
+            Action::Mount(i) if self.mountable(i, (self.drives)()) => self.toggle(i),
+            Action::Unmount(i) if self.holds_guard(i) => {
+                self.ask_release(Purpose::Unmount, vec![i]);
+                Task::none()
+            }
+            Action::Mount(_) | Action::Unmount(_) => Task::none(),
+            Action::Failed(why) => {
+                self.tray = None;
+                self.tray_ready = false;
+                self.fail(format!(
+                    "La bandeja del sistema dejó de funcionar ({why}). Cerrar la ventana saldrá de NetDisk."
+                ));
+                self.show()
+            }
         }
     }
 
@@ -692,18 +967,9 @@ impl App {
                 self.slots[i] = Slot::Idle;
                 self.toggle(i)
             }
-            Slot::Lost {
-                guard: guard @ Some(_),
-                ..
-            } => {
-                let Some(guard) = guard.take() else {
-                    return Task::none();
-                };
-                self.pending = Some(Pending {
-                    index: i,
-                    op: Op::Reconnect,
-                });
-                Task::perform(release(guard), move |t| Message::Reconnected(i, t))
+            Slot::Lost { guard: Some(_), .. } => {
+                self.ask_release(Purpose::Reconnect, vec![i]);
+                Task::none()
             }
             _ => Task::none(),
         }
@@ -766,7 +1032,7 @@ impl App {
 
     /// Releases every mount off the UI thread; the window exits only once all
     /// of them have ended without a warning.
-    fn close_request(&mut self) -> Task<Message> {
+    pub(crate) fn close_request(&mut self) -> Task<Message> {
         self.closing = true;
         self.prompt = None;
         let mut releases = Vec::new();
@@ -796,6 +1062,11 @@ impl App {
         }
         iced::exit()
     }
+}
+
+fn logical_drives() -> u32 {
+    // SAFETY: takes no arguments and only reads the process-visible drive bitmap.
+    unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() }
 }
 
 fn describe(label: &str, teardown: &Teardown) -> (String, bool) {

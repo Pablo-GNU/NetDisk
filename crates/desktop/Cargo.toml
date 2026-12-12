@@ -11,7 +11,7 @@ path = "src/main.rs"
 netdisk = { path = "../.." }
 netdisk-drive = { path = "../drive" }
 netdisk-ssh = { path = "../ssh" }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 zeroize = "1"
 iced = { version = "0.13.1", default-features = false, features = ["tiny-skia", "tokio"] }
 rfd = "0.15"
@@ -22,4 +22,3 @@ rand = "0.10"
 russh = { version = "0.66.1", default-features = false, features = ["ring", "key-rsa", "key-ecdsa", "key-encryption", "cipher-aes-ctr", "cipher-aes-gcm"] }
 russh-sftp = "4"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time"] }
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
