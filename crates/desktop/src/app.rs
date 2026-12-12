@@ -782,7 +782,7 @@ impl App {
             Action::Failed(why) => {
                 self.tray = None;
                 self.tray_ready = false;
-                self.fail(format!(
+                self.problem(format!(
                     "La bandeja del sistema dejó de funcionar ({why}). Cerrar la ventana saldrá de NetDisk."
                 ));
                 self.show()

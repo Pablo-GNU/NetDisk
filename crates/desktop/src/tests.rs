@@ -1581,3 +1581,24 @@ fn a_tray_mount_is_revalidated_against_the_drives_in_use_now() {
     tray(&mut a, Action::Mount(0));
     assert!(is_pending_mount(&a));
 }
+
+#[test]
+fn a_tray_failure_while_closing_keeps_the_earlier_shutdown_warning() {
+    let (mut a, _d) = mounted_app(&[saved("A", 'P'), saved("B", 'Q')]);
+    a.tray_ready = true;
+    quit(&mut a);
+    let _ = a.update(Message::Unmounted(
+        0,
+        Teardown::Warning("datos de A".into()),
+    ));
+    assert!(a.closing);
+    tray(&mut a, Action::Failed("icono perdido".into()));
+    let _ = a.update(Message::Unmounted(1, Teardown::Released));
+    assert!(!a.closing && !a.tray_ready && !a.hidden);
+    let n = a.notice.as_ref().unwrap();
+    assert!(
+        n.error && n.text.contains("datos de A") && n.text.contains("icono perdido"),
+        "{}",
+        n.text
+    );
+}
