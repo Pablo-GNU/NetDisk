@@ -9,12 +9,15 @@ S3. “quiero que esto me deje meter nombre, puerto, servidor (ip) y contraseña
 S4. “crees que podremos programar esto desde cero en rust?” “me gusta lo que dices de pocas dependencias y maxima eficiencia. sobre todo lo que quiero es velocidad en las copias de ficheros, muevo ficheros de 100gb facilmente.” Check 64-bit offsets, bounded transfers and integrity. Assumptions: WinFsp, SFTP, Windows credentials, Spanish UI, selectable drive letter and remote directory as designed. No promised throughput.
 
 ## Tasks
-T1 S3,S4 | parent, foundation | in progress | profiles, credentials and build | pending
-T2 S1,S3,S4 | worker, parallel | pending | SSH trust and SFTP | pending
-T3 S1,S4 | worker, parallel | pending | WinFsp file operations | pending
-T4 S2,S3 | worker, parallel | pending | desktop editor | pending
-T5 S1–S4 | parent, dependent | pending | integration, checks and documentation | pending
+T1 S3,S4 | parent + worker (context) | checks partial | profiles, credentials and build | d4d3513, baa4871, e01c0bf
+T2 S1,S3,S4 | worker, parallel | done | SSH trust and SFTP | 911c71e + a30eb54; 29 green, high_risk review approved
+T3 S1,S4 | worker, parallel | done | WinFsp file operations | fd2a63c; RED then GREEN 26 + live smoke, verified, high_risk review approved (2034 lines). Concurrent append and final flush advisories.
+T4 S2,S3 | worker, parallel | done | desktop editor | 256dc1d; reservation RED then GREEN 25 verified, high_risk review approved (1836 lines)
+T5 S1–S4 | worker (context) + parent, dependent | in progress | integration, checks and documentation | Live loopback SSH + WinFsp passed, pending final checks
 
 ## Log
 L1 Tengo la necesidad de tener una aplicacion que me permita motnar discos por SSH como si fuesen volumenes de windows. es decir, que yo tenga un panel donde pueda ver los discos configurados y en cada disco un boton de montar (cambiara a desmontar cuando este montado) y otro de editar. ademas un boton global de crear donde pueda añadir discos. quiero que esto me deje meter nombre, puerto, servidor (ip) y contraseña, la contraseña la podra almacenar o pregutnar en cada montaje. tambien me dejara seleccioar una clave privada para poder usar y guardara la clave en configuracion (la ruta del fichero). piensa en el diseño y proponlo en gentle-desing
 L2 2026-12-11 Corrections and preferences quoted in S2–S4. “bueno, entonces ya puedes desarrollarlo?” Chosen design/netdisk-ssh/03-panel.html; 01-lista.html and 02-tarjetas.html are alternatives. Each parallel behavior is independently substantial. No prior code, commits or runner. Direct SFTP benchmark on Windows: 2 GB at 70.77/109.96 MB/s up/down, not a mounted result. Use synthetic data only.
+L3 T1 RED missing profile module; GREEN 3 tests in native Windows temp (WSL locks unsupported). d4d3513: 313 authored lines, high_risk credentials, review due after correction. Verify flagged password/auth mismatch and duplicate credential ownership. Build foundation delegated at context limit. Locked workspace compiled in 51 s with temporary libclang. Workspace assessment needs committed range due to untracked files. Parallel workers T2–4 share stable src/remote.rs, tracked together while T1 completes.
+L4 RED 2 regressions, GREEN 4/4 isolated at baa4871. Profile + workspace high_risk reviews granted, approved and consumed, 18+10 advisories. Independent verification blocked on live drift after static correction check; parent verified exact snapshots. Suite 81 passed (7 s). 428 authored profile lines + 159 workspace + 1679 SSH. T2 26 green; T3 24 green; T4 23 green. T5 delegated at context limit.
+L5 T2 RED then GREEN: fixed runtime teardown panic, exclusive create and negotiated limits. 1816 authored lines. Targeted verify passed. Temporary copy removed as authorized. T3 WinFsp smoke passed on RAM backend, T4 visually checked on Windows with 0/2 demo profiles. T5 release built and 90 green (lifecycle tests had no RED); error cases pending for T3 multi-handle integrity and T4 letter reservation.

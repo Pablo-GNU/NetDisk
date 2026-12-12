@@ -1,0 +1,43 @@
+# NetDisk
+
+Mounts SSH/SFTP folders as Windows drive letters, with a desktop panel to list, mount and edit disks. Windows 10/11 x64 only.
+
+## Quick path
+
+1. Install [WinFsp](https://winfsp.dev) (standard install, x64).
+2. Install Rust (MSVC toolchain) and LLVM's `libclang`; point `LIBCLANG_PATH` at the folder holding `libclang.dll`.
+3. Build and run:
+
+```powershell
+$env:LIBCLANG_PATH = "C:\path\to\libclang\folder"
+cargo test --locked
+cargo build --release --locked
+.\target\release\netdisk.exe
+```
+
+If `CARGO_TARGET_DIR` is set, the executable is in its `release` folder instead. On WSL-backed sources, use a Windows-local target directory for compiler locks. The build was tested with x64 MSVC, Windows SDK 10.0.26100.0 and libclang 18.1.1. No installer is required for NetDisk itself.
+
+## Details
+
+| Topic | Behaviour |
+|-------|-----------|
+| libclang | Needed at build time by WinFsp's bindings (`winfsp-sys`). Not needed to run. |
+| WinFsp DLL | Delay-loaded. At first mount NetDisk loads it by absolute path from the install directory in `HKLM\SOFTWARE\WOW6432Node\WinFsp` (`InstallDir`), or else from the system's Program Files (x86) `WinFsp` folder. The current directory and `PATH` are never searched. |
+| Settings | `%LOCALAPPDATA%\NetDisk\profiles.json` (disks) and `hosts.json` (pinned host keys). No passwords in either file. |
+| Password: save | Stored in Windows Credential Manager; read only from the saved disk when mounting. |
+| Password: ask | Typed at each mount, kept only until authentication ends. |
+| Private key | Only the file path is saved; a passphrase, if any, is asked like a password. |
+| Host key | First connection shows the SHA256 fingerprint; the host is pinned only after you accept it. A changed key is refused. |
+| Lifecycle | Each mount lives on its own thread; unmounting (or closing the app) stops it and waits for it. |
+
+## Limitations
+
+- **Preview build: use copies of your data.** Avoid concurrent appends to the same file: one writer can overwrite another. Close files before unmounting or closing NetDisk. Final flush errors on disconnect may not reach the UI; compare file hashes before deleting originals.
+- Windows x64 with WinFsp installed; no Linux/macOS support.
+- SFTP only; a password or key is required, no agent or Windows-credential SSO.
+- The UI is in Spanish. Verify the first fingerprint with your server administrator before accepting it. Use a restricted SSH account: the selected folder is not a security sandbox.
+- Throughput depends on the network and server. A direct SFTP transfer is not a benchmark of the mounted drive.
+
+## Check the Windows mount
+
+`cargo test --locked -p netdisk-drive -- --ignored --nocapture` temporarily mounts an in-memory volume on an unused letter using a standard x64 WinFsp installation. It exercises Windows file operations and unmounting without contacting an SSH server. `cargo test --locked -p netdisk-desktop --bin netdisk -- --ignored --nocapture` runs an SSH/SFTP server on loopback with synthetic credentials and checks fingerprint confirmation, mounting, reads, writes and unmounting. Run these mount tests separately. To check a specific server, use a disposable remote folder, copy a test file in both directions and compare SHA-256 hashes.

@@ -2254,7 +2254,14 @@ version = "0.1.0"
 dependencies = [
  "iced",
  "netdisk",
+ "netdisk-drive",
+ "netdisk-ssh",
+ "rand 0.10.5",
  "rfd",
+ "russh",
+ "russh-sftp",
+ "tokio",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
