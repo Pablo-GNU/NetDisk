@@ -3,6 +3,7 @@
 use std::io;
 use std::time::{Duration, UNIX_EPOCH};
 
+use netdisk::locale::{Language, current};
 use netdisk::remote::{Disposition, Metadata, OpenMode};
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, StatusCode};
@@ -80,32 +81,89 @@ pub(crate) fn metadata(attrs: &FileAttributes) -> Option<Metadata> {
 
 /// Spanish `io::Error` with the closest `ErrorKind` for an SFTP failure.
 pub(crate) fn map_err(error: SftpError) -> io::Error {
+    map_err_in(current(), error)
+}
+
+fn map_err_in(lang: Language, error: SftpError) -> io::Error {
+    let tr = |en: &'static str, es: &'static str| -> &'static str { lang.pick(en, es) };
     use io::ErrorKind as K;
     let (kind, text) = match error {
         SftpError::Status(status) => match status.status_code {
-            StatusCode::NoSuchFile => (K::NotFound, "No existe en el servidor."),
-            StatusCode::PermissionDenied => {
-                (K::PermissionDenied, "Permiso denegado por el servidor.")
-            }
-            StatusCode::OpUnsupported => (K::Unsupported, "El servidor no admite esta operación."),
-            StatusCode::Eof => (K::UnexpectedEof, "Fin de archivo inesperado."),
-            StatusCode::BadMessage => {
-                (K::InvalidData, "El servidor envió una respuesta no válida.")
-            }
-            StatusCode::NoConnection | StatusCode::ConnectionLost => {
-                (K::BrokenPipe, "Se perdió la conexión con el servidor.")
-            }
-            StatusCode::Ok | StatusCode::Failure => (K::Other, "El servidor rechazó la operación."),
+            StatusCode::NoSuchFile => (
+                K::NotFound,
+                tr(
+                    "It does not exist on the server.",
+                    "No existe en el servidor.",
+                ),
+            ),
+            StatusCode::PermissionDenied => (
+                K::PermissionDenied,
+                tr(
+                    "Permission denied by the server.",
+                    "Permiso denegado por el servidor.",
+                ),
+            ),
+            StatusCode::OpUnsupported => (
+                K::Unsupported,
+                tr(
+                    "The server does not support this operation.",
+                    "El servidor no admite esta operación.",
+                ),
+            ),
+            StatusCode::Eof => (
+                K::UnexpectedEof,
+                tr("Unexpected end of file.", "Fin de archivo inesperado."),
+            ),
+            StatusCode::BadMessage => (
+                K::InvalidData,
+                tr(
+                    "The server sent an invalid response.",
+                    "El servidor envió una respuesta no válida.",
+                ),
+            ),
+            StatusCode::NoConnection | StatusCode::ConnectionLost => (
+                K::BrokenPipe,
+                tr(
+                    "The connection to the server was lost.",
+                    "Se perdió la conexión con el servidor.",
+                ),
+            ),
+            StatusCode::Ok | StatusCode::Failure => (
+                K::Other,
+                tr(
+                    "The server rejected the operation.",
+                    "El servidor rechazó la operación.",
+                ),
+            ),
         },
-        SftpError::Timeout => (K::TimedOut, "Se agotó el tiempo de espera del servidor."),
+        SftpError::Timeout => (
+            K::TimedOut,
+            tr(
+                "The server timed out.",
+                "Se agotó el tiempo de espera del servidor.",
+            ),
+        ),
         SftpError::Limited(_) => (
             K::InvalidInput,
-            "Operación por encima del límite del servidor.",
+            tr(
+                "Operation exceeds the server limit.",
+                "Operación por encima del límite del servidor.",
+            ),
         ),
-        SftpError::UnexpectedPacket => (K::InvalidData, "Respuesta inesperada del servidor."),
-        SftpError::IO(_) | SftpError::UnexpectedBehavior(_) => {
-            (K::BrokenPipe, "Se perdió la conexión con el servidor.")
-        }
+        SftpError::UnexpectedPacket => (
+            K::InvalidData,
+            tr(
+                "Unexpected response from the server.",
+                "Respuesta inesperada del servidor.",
+            ),
+        ),
+        SftpError::IO(_) | SftpError::UnexpectedBehavior(_) => (
+            K::BrokenPipe,
+            tr(
+                "The connection to the server was lost.",
+                "Se perdió la conexión con el servidor.",
+            ),
+        ),
     };
     io::Error::new(kind, text)
 }
@@ -263,51 +321,99 @@ mod tests {
     }
 
     #[test]
-    fn errors_map_to_kinds_with_spanish_text() {
+    fn errors_map_to_kinds_with_text_in_each_language() {
+        use io::ErrorKind as K;
+        let lost = (
+            "The connection to the server was lost.",
+            "Se perdió la conexión con el servidor.",
+        );
         let cases = [
             (
                 status(StatusCode::NoSuchFile),
-                io::ErrorKind::NotFound,
-                "No existe",
+                K::NotFound,
+                (
+                    "It does not exist on the server.",
+                    "No existe en el servidor.",
+                ),
             ),
             (
                 status(StatusCode::PermissionDenied),
-                io::ErrorKind::PermissionDenied,
-                "Permiso denegado",
+                K::PermissionDenied,
+                (
+                    "Permission denied by the server.",
+                    "Permiso denegado por el servidor.",
+                ),
             ),
             (
                 status(StatusCode::OpUnsupported),
-                io::ErrorKind::Unsupported,
-                "no admite",
+                K::Unsupported,
+                (
+                    "The server does not support this operation.",
+                    "El servidor no admite esta operación.",
+                ),
             ),
-            (status(StatusCode::Failure), io::ErrorKind::Other, "rechazó"),
+            (
+                status(StatusCode::Eof),
+                K::UnexpectedEof,
+                ("Unexpected end of file.", "Fin de archivo inesperado."),
+            ),
+            (
+                status(StatusCode::Failure),
+                K::Other,
+                (
+                    "The server rejected the operation.",
+                    "El servidor rechazó la operación.",
+                ),
+            ),
             (
                 status(StatusCode::BadMessage),
-                io::ErrorKind::InvalidData,
-                "respuesta",
+                K::InvalidData,
+                (
+                    "The server sent an invalid response.",
+                    "El servidor envió una respuesta no válida.",
+                ),
             ),
+            (status(StatusCode::ConnectionLost), K::BrokenPipe, lost),
             (
-                status(StatusCode::ConnectionLost),
-                io::ErrorKind::BrokenPipe,
-                "conexión",
+                SftpError::Timeout,
+                K::TimedOut,
+                (
+                    "The server timed out.",
+                    "Se agotó el tiempo de espera del servidor.",
+                ),
             ),
-            (SftpError::Timeout, io::ErrorKind::TimedOut, "tiempo"),
-            (
-                SftpError::IO("x".into()),
-                io::ErrorKind::BrokenPipe,
-                "conexión",
-            ),
+            (SftpError::IO("x".into()), K::BrokenPipe, lost),
             (
                 SftpError::Limited("x".into()),
-                io::ErrorKind::InvalidInput,
-                "límite",
+                K::InvalidInput,
+                (
+                    "Operation exceeds the server limit.",
+                    "Operación por encima del límite del servidor.",
+                ),
+            ),
+            (
+                SftpError::UnexpectedPacket,
+                K::InvalidData,
+                (
+                    "Unexpected response from the server.",
+                    "Respuesta inesperada del servidor.",
+                ),
             ),
         ];
-        for (err, kind, text) in cases {
-            let e = map_err(err);
-            assert_eq!(e.kind(), kind);
-            assert!(e.to_string().contains(text), "{e}");
-            assert!(!e.to_string().contains("server text"));
+        for (err, kind, (en, es)) in cases {
+            let copy = |e: &SftpError| match e {
+                SftpError::Status(s) => status(s.status_code),
+                SftpError::Timeout => SftpError::Timeout,
+                SftpError::IO(_) => SftpError::IO("x".into()),
+                SftpError::Limited(_) => SftpError::Limited("x".into()),
+                _ => SftpError::UnexpectedPacket,
+            };
+            let spanish = map_err_in(Language::Spanish, copy(&err));
+            let english = map_err(err);
+            assert_eq!((english.kind(), spanish.kind()), (kind, kind));
+            assert_eq!(english.to_string(), en);
+            assert_eq!(spanish.to_string(), es);
+            assert!(!english.to_string().contains("server text"));
         }
     }
 }

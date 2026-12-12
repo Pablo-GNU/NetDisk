@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::SystemTime;
 
+use netdisk::locale::{Language, current};
 use netdisk::remote::{Disposition, Handle, Metadata, OpenMode, Remote};
 use winfsp::filesystem::{
     DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo,
@@ -95,18 +96,37 @@ pub(crate) struct Ledger {
 }
 
 impl Ledger {
-    /// Spanish descriptions of everything that leaves written data uncertain.
+    /// Descriptions, in the current language, of everything that leaves written data uncertain.
     pub(crate) fn warnings(&self) -> Vec<String> {
+        self.warnings_in(current())
+    }
+
+    pub(crate) fn warnings_in(&self, lang: Language) -> Vec<String> {
         let kinds = [
-            (&self.failed_writes, "escrituras fallidas o incompletas"),
-            (&self.failed_flushes, "vaciados de escritura fallidos"),
+            (
+                &self.failed_writes,
+                lang.pick(
+                    "failed or incomplete writes",
+                    "escrituras fallidas o incompletas",
+                ),
+            ),
+            (
+                &self.failed_flushes,
+                lang.pick("failed write flushes", "vaciados de escritura fallidos"),
+            ),
             (
                 &self.unconfirmed_drops,
-                "archivos cerrados sin confirmar su escritura",
+                lang.pick(
+                    "files closed without confirming their write",
+                    "archivos cerrados sin confirmar su escritura",
+                ),
             ),
             (
                 &self.cleanup_failures,
-                "errores al guardar o borrar al cerrar archivos",
+                lang.pick(
+                    "errors saving or deleting when closing files",
+                    "errores al guardar o borrar al cerrar archivos",
+                ),
             ),
         ];
         kinds

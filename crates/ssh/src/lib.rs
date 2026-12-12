@@ -16,6 +16,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use netdisk::locale::tr;
 use netdisk::profile::Profile;
 use netdisk::remote::{
     self, DirEntry, LostFlag, Metadata, MountError, OpenMode, Remote, Space, check_path,
@@ -95,7 +96,15 @@ pub fn connect(
         .thread_name("netdisk-ssh")
         .enable_all()
         .build()
-        .map_err(|e| failed(format!("No se pudo iniciar la conexión: {e}")))?;
+        .map_err(|e| {
+            failed(format!(
+                "{}: {e}",
+                tr(
+                    "Could not start the connection",
+                    "No se pudo iniciar la conexión"
+                )
+            ))
+        })?;
     match rt.block_on(open(profile, creds, verifier)) {
         Ok(mut session) => {
             session.rt = Some(rt);
@@ -110,10 +119,12 @@ pub fn connect(
             let verdict = verdict.lock().unwrap_or_else(|e| e.into_inner()).take();
             Err(match verdict {
                 Some(Verdict::Unknown(fingerprint)) => MountError::Trust(fingerprint),
-                Some(Verdict::Changed) => failed(
+                Some(Verdict::Changed) => failed(tr(
+                    "The server key has changed. For safety no connection is made; \
+                     if the change is legitimate, remove the saved key for that server.",
                     "La clave del servidor ha cambiado. Por seguridad no se conecta; \
                      si el cambio es legítimo, elimina la clave guardada de ese servidor.",
-                ),
+                )),
                 Some(Verdict::Failed(text)) => failed(text),
                 None => e,
             })
@@ -129,7 +140,10 @@ async fn within_time<T>(
     match tokio::time::timeout(limit, work).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(e)) => Err(failed(format!("{what}: {e}"))),
-        Err(_) => Err(failed(format!("{what}: tiempo de espera agotado."))),
+        Err(_) => Err(failed(format!(
+            "{what}: {}",
+            tr("timed out.", "tiempo de espera agotado.")
+        ))),
     }
 }
 
@@ -147,39 +161,62 @@ async fn open(
     let address = (profile.host.as_str(), profile.port);
     let mut ssh = within_time(
         CONNECT_TIMEOUT,
-        "No se pudo conectar con el servidor",
+        tr(
+            "Could not connect to the server",
+            "No se pudo conectar con el servidor",
+        ),
         client::connect(Arc::new(config), address, verifier),
     )
     .await?;
     let user = profile.user.clone();
-    let authenticated = within_time(AUTH_TIMEOUT, "No se pudo autenticar", async {
-        match creds {
-            Credentials::Password(password) => {
-                ssh.authenticate_password(user, password.as_str()).await
-            }
-            Credentials::Key(key) => {
-                let hash = ssh.best_supported_rsa_hash().await?.flatten();
-                ssh.authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
+    let authenticated = within_time(
+        AUTH_TIMEOUT,
+        tr("Could not authenticate", "No se pudo autenticar"),
+        async {
+            match creds {
+                Credentials::Password(password) => {
+                    ssh.authenticate_password(user, password.as_str()).await
+                }
+                Credentials::Key(key) => {
+                    let hash = ssh.best_supported_rsa_hash().await?.flatten();
+                    ssh.authenticate_publickey(
+                        user,
+                        PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+                    )
                     .await
+                }
             }
-        }
-    })
+        },
+    )
     .await?;
     if !authenticated.success() {
-        return Err(failed("El servidor rechazó el usuario o las credenciales."));
+        return Err(failed(tr(
+            "The server rejected the user or credentials.",
+            "El servidor rechazó el usuario o las credenciales.",
+        )));
     }
-    let subsystem = within_time(AUTH_TIMEOUT, "No se pudo abrir SFTP", async {
-        let channel = ssh.channel_open_session().await?;
-        channel.request_subsystem(true, "sftp").await?;
-        Ok(channel.into_stream())
-    })
+    let subsystem = within_time(
+        AUTH_TIMEOUT,
+        tr("Could not open SFTP", "No se pudo abrir SFTP"),
+        async {
+            let channel = ssh.channel_open_session().await?;
+            channel.request_subsystem(true, "sftp").await?;
+            Ok(channel.into_stream())
+        },
+    )
     .await?;
     let sftp_config = SftpConfig {
         request_timeout_secs: REQUEST_TIMEOUT_SECS,
         ..Default::default()
     };
     let mut sftp = RawSftpSession::new_with_config(subsystem, sftp_config);
-    let sftp_failed = |e: SftpError| failed(format!("SFTP no respondió: {}", map_err(e)));
+    let sftp_failed = |e: SftpError| {
+        failed(format!(
+            "{}: {}",
+            tr("SFTP did not respond", "SFTP no respondió"),
+            map_err(e)
+        ))
+    };
     let version = sftp.init().await.map_err(sftp_failed)?;
     let has = |name: &str, value: &str| version.extensions.get(name).is_some_and(|v| v == value);
     let mut limits = Limits::default();
@@ -194,7 +231,7 @@ async fn open(
     let root = real.files.into_iter().next().map(|f| f.filename);
     let root = root
         .filter(|r| r.starts_with('/'))
-        .ok_or_else(|| failed("Ruta remota no válida."))?;
+        .ok_or_else(|| failed(tr("Invalid remote path.", "Ruta remota no válida.")))?;
     let root = if root.len() > 1 {
         root.trim_end_matches('/').to_owned()
     } else {
@@ -206,7 +243,10 @@ async fn open(
         .ok()
         .and_then(|a| metadata(&a.attrs));
     if !folder.is_some_and(|m| m.is_dir) {
-        return Err(failed("La carpeta remota no existe o no es una carpeta."));
+        return Err(failed(tr(
+            "The remote folder does not exist or is not a folder.",
+            "La carpeta remota no existe o no es una carpeta.",
+        )));
     }
     Ok(Session {
         rt: None,
@@ -314,7 +354,10 @@ impl Session {
         if self.lost.load(Ordering::SeqCst) {
             return Err(error(
                 io::ErrorKind::NotConnected,
-                "Se perdió la conexión con el servidor.",
+                tr(
+                    "The connection to the server was lost.",
+                    "Se perdió la conexión con el servidor.",
+                ),
             ));
         }
         self.rt
@@ -328,7 +371,10 @@ impl Session {
         let empty = || {
             error(
                 io::ErrorKind::InvalidData,
-                "El servidor envió una respuesta vacía.",
+                tr(
+                    "The server sent an empty response.",
+                    "El servidor envió una respuesta vacía.",
+                ),
             )
         };
         name.files
@@ -344,7 +390,10 @@ impl Session {
         } else {
             Err(error(
                 io::ErrorKind::PermissionDenied,
-                "Un enlace simbólico apunta fuera de la carpeta del disco.",
+                tr(
+                    "A symbolic link points outside the disk folder.",
+                    "Un enlace simbólico apunta fuera de la carpeta del disco.",
+                ),
             ))
         }
     }
@@ -441,7 +490,10 @@ fn not_root(path: &str) -> io::Result<()> {
     if path == "/" {
         return Err(error(
             io::ErrorKind::PermissionDenied,
-            "No se puede modificar la raíz del disco.",
+            tr(
+                "The disk root cannot be modified.",
+                "No se puede modificar la raíz del disco.",
+            ),
         ));
     }
     Ok(())
@@ -535,7 +587,13 @@ impl Remote for SshRemote {
         s.run(async {
             let real = s.resolve(path, false).await?;
             match s.lstat(&real).await? {
-                None => Err(error(io::ErrorKind::NotFound, "No existe en el servidor.")),
+                None => Err(error(
+                    io::ErrorKind::NotFound,
+                    tr(
+                        "It does not exist on the server.",
+                        "No existe en el servidor.",
+                    ),
+                )),
                 Some(a) if a.is_dir() => Err(error(io::ErrorKind::IsADirectory, "Es una carpeta.")),
                 Some(_) => s.sftp.remove(real).await.map(|_| ()).map_err(map_err),
             }
@@ -548,17 +606,24 @@ impl Remote for SshRemote {
         s.run(async {
             let real = s.resolve(path, false).await?;
             match s.lstat(&real).await? {
-                None => Err(error(io::ErrorKind::NotFound, "No existe en el servidor.")),
+                None => Err(error(
+                    io::ErrorKind::NotFound,
+                    tr(
+                        "It does not exist on the server.",
+                        "No existe en el servidor.",
+                    ),
+                )),
                 // A link shown as a folder: remove the link, never its target.
                 Some(a) if a.is_symlink() => s.sftp.remove(real).await.map(|_| ()).map_err(map_err),
-                Some(a) if !a.is_dir() => {
-                    Err(error(io::ErrorKind::NotADirectory, "No es una carpeta."))
-                }
+                Some(a) if !a.is_dir() => Err(error(
+                    io::ErrorKind::NotADirectory,
+                    tr("It is not a folder.", "No es una carpeta."),
+                )),
                 Some(_) => match s.sftp.rmdir(real.as_str()).await {
                     Ok(_) => Ok(()),
                     Err(_) if !s.is_empty_dir(&real).await => Err(error(
                         io::ErrorKind::DirectoryNotEmpty,
-                        "La carpeta no está vacía.",
+                        tr("The folder is not empty.", "La carpeta no está vacía."),
                     )),
                     Err(e) => Err(map_err(e)),
                 },
@@ -573,7 +638,13 @@ impl Remote for SshRemote {
         s.run(async {
             let (source, target) = (s.resolve(from, false).await?, s.resolve(to, false).await?);
             if s.lstat(&source).await?.is_none() {
-                return Err(error(io::ErrorKind::NotFound, "No existe en el servidor."));
+                return Err(error(
+                    io::ErrorKind::NotFound,
+                    tr(
+                        "It does not exist on the server.",
+                        "No existe en el servidor.",
+                    ),
+                ));
             }
             if s.lstat(&target).await?.is_none() {
                 return s
@@ -593,7 +664,10 @@ impl Remote for SshRemote {
             if !s.posix_rename {
                 return Err(error(
                     io::ErrorKind::Unsupported,
-                    "El servidor no permite reemplazar archivos de forma segura.",
+                    tr(
+                        "The server does not allow replacing files safely.",
+                        "El servidor no permite reemplazar archivos de forma segura.",
+                    ),
                 ));
             }
             s.sftp
@@ -613,7 +687,10 @@ impl Remote for SshRemote {
         let unsupported = || {
             error(
                 io::ErrorKind::Unsupported,
-                "El servidor no informa del espacio libre.",
+                tr(
+                    "The server does not report free space.",
+                    "El servidor no informa del espacio libre.",
+                ),
             )
         };
         if !s.statvfs {
@@ -627,7 +704,10 @@ impl Remote for SshRemote {
                 .map_err(|_| unsupported())?;
             let bytes = |blocks: u64| {
                 blocks.checked_mul(stat.fragment_size).ok_or_else(|| {
-                    error(io::ErrorKind::InvalidData, "Tamaño de volumen no válido.")
+                    error(
+                        io::ErrorKind::InvalidData,
+                        tr("Invalid volume size.", "Tamaño de volumen no válido."),
+                    )
                 })
             };
             Ok(Space {
@@ -651,7 +731,10 @@ impl SshFile {
         } else {
             Err(error(
                 io::ErrorKind::PermissionDenied,
-                "El archivo está abierto en solo lectura.",
+                tr(
+                    "The file is open read-only.",
+                    "El archivo está abierto en solo lectura.",
+                ),
             ))
         }
     }
@@ -708,7 +791,10 @@ impl remote::Handle for SshFile {
             stat.attrs.size.ok_or_else(|| {
                 error(
                     io::ErrorKind::InvalidData,
-                    "El servidor no informó el tamaño.",
+                    tr(
+                        "The server did not report the size.",
+                        "El servidor no informó el tamaño.",
+                    ),
                 )
             })
         })
@@ -792,18 +878,15 @@ mod tests {
 
         let mut invalid = profile(Auth::Ask);
         invalid.user = " ".into();
-        assert_eq!(
-            failure(&invalid, Some("x"), &hosts),
-            "Indica el usuario SSH."
-        );
+        assert_eq!(failure(&invalid, Some("x"), &hosts), "Enter the SSH user.");
         assert_eq!(
             failure(&profile(Auth::Ask), None, &hosts),
-            "Falta la contraseña."
+            "The password is missing."
         );
 
         std::fs::write(&hosts, "garbage").unwrap();
         let text = failure(&profile(Auth::Ask), Some("x"), &hosts);
-        assert!(text.contains("claves de confianza"), "{text}");
+        assert!(text.contains("trusted keys"), "{text}");
         assert_eq!(std::fs::read_to_string(&hosts).unwrap(), "garbage");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1055,7 +1138,7 @@ mod tests {
         s.lost.store(true, Ordering::SeqCst);
         let refused = |e: io::Error| {
             assert_eq!(e.kind(), io::ErrorKind::NotConnected);
-            assert_eq!(e.to_string(), "Se perdió la conexión con el servidor.");
+            assert_eq!(e.to_string(), "The connection to the server was lost.");
         };
         refused(file.write_at(1, b"b").unwrap_err());
         refused(file.len().unwrap_err());

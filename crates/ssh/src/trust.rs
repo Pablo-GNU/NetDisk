@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use netdisk::locale::{Language, current, tr};
 use russh::client;
 use russh::keys::{HashAlg, PublicKeyOrCertificate};
 use serde_json::Value;
@@ -52,10 +53,15 @@ fn valid_fingerprint(text: &str) -> bool {
 }
 
 fn invalid(file: &Path) -> String {
-    format!(
-        "El archivo de claves de confianza no es válido ({}). Revísalo antes de conectar.",
-        file.display()
-    )
+    let file = file.display();
+    match current() {
+        Language::English => {
+            format!("The trusted keys file is not valid ({file}). Review it before connecting.")
+        }
+        Language::Spanish => format!(
+            "El archivo de claves de confianza no es válido ({file}). Revísalo antes de conectar."
+        ),
+    }
 }
 
 /// Reads the pin file; a missing file is empty, anything malformed is an error.
@@ -64,9 +70,12 @@ pub(crate) fn load_pins(file: &Path) -> Result<BTreeMap<String, String>, String>
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => {
-            return Err(format!(
-                "No se pudo leer el archivo de claves de confianza: {e}"
-            ));
+            return Err(match current() {
+                Language::English => format!("Could not read the trusted keys file: {e}"),
+                Language::Spanish => {
+                    format!("No se pudo leer el archivo de claves de confianza: {e}")
+                }
+            });
         }
     };
     let parsed: Value = serde_json::from_slice(&bytes).map_err(|_| invalid(file))?;
@@ -95,13 +104,22 @@ pub(crate) fn save_pin(file: &Path, key: &str, fingerprint: &str) -> Result<(), 
     let mut pins = load_pins(file)?;
     match pins.get(key) {
         Some(pin) if pin == fingerprint => return Ok(()),
-        Some(_) => return Err("Ya hay otra clave de confianza para este servidor.".into()),
+        Some(_) => {
+            return Err(tr(
+                "There is already another trusted key for this server.",
+                "Ya hay otra clave de confianza para este servidor.",
+            )
+            .into());
+        }
         None => {}
     }
     pins.insert(key.to_owned(), fingerprint.to_owned());
     let text = serde_json::to_vec_pretty(&serde_json::json!({ "version": 1, "hosts": pins }))
         .map_err(|e| e.to_string())?;
-    let fail = |e: io::Error| format!("No se pudo guardar la clave de confianza: {e}");
+    let fail = |e: io::Error| match current() {
+        Language::English => format!("Could not save the trusted key: {e}"),
+        Language::Spanish => format!("No se pudo guardar la clave de confianza: {e}"),
+    };
     if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir).map_err(fail)?;
     }
@@ -154,7 +172,11 @@ impl client::Handler for Verifier {
     ) -> Result<bool, Self::Error> {
         let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
             return self.refuse(Verdict::Failed(
-                "El servidor usa un certificado de host, que no está admitido.".into(),
+                tr(
+                    "The server uses a host certificate, which is not supported.",
+                    "El servidor usa un certificado de host, que no está admitido.",
+                )
+                .into(),
             ));
         };
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
@@ -261,7 +283,7 @@ mod tests {
         for text in bad {
             fs::write(&file, &text).unwrap();
             let e = load_pins(&file).unwrap_err();
-            assert!(e.contains("claves de confianza"), "{e}");
+            assert!(e.contains("trusted keys file is not valid"), "{e}");
             assert!(save_pin(&file, "b:22", FP).is_err());
             assert_eq!(fs::read_to_string(&file).unwrap(), text);
         }

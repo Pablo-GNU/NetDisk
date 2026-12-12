@@ -2,6 +2,8 @@
 
 use std::ptr::null_mut;
 
+use netdisk::locale::{Language, current};
+
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -27,10 +29,13 @@ impl Drop for Token {
 }
 
 fn failure(what: &str) -> String {
-    format!(
-        "No se pudo proteger la unidad para tu usuario ({what}: {}).",
-        std::io::Error::last_os_error()
-    )
+    let os = std::io::Error::last_os_error();
+    match current() {
+        Language::English => format!("Could not protect the drive for your user ({what}: {os})."),
+        Language::Spanish => {
+            format!("No se pudo proteger la unidad para tu usuario ({what}: {os}).")
+        }
+    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
