@@ -1,0 +1,42 @@
+name: Windows release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    if: github.event.deleted == false
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: ci
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+      LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+      - name: Check release tag against Cargo
+        run: |
+          $version = ./.github/scripts/release-version.ps1 -Tag $env:GITHUB_REF_NAME
+          "NETDISK_VERSION=$version" >> $env:GITHUB_ENV
+      - run: cargo build --release --locked
+      - name: Bundle verified WinFsp and compile the installer
+        run: ./.github/scripts/package.ps1 -Version $env:NETDISK_VERSION
+      - name: Publish installer and SHA-256
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP "NetDisk-Setup-$env:NETDISK_VERSION.exe"
+          gh release create $env:GITHUB_REF_NAME $installer "$installer.sha256" --verify-tag --generate-notes

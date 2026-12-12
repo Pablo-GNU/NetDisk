@@ -1,0 +1,29 @@
+name: Windows CI
+
+on:
+  push:
+    branches:
+      - '**'
+    # release.yml calls this workflow for v* tags before publishing.
+    tags-ignore:
+      - 'v*'
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+      LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+      - run: cargo build --locked
+      # WinFsp is delay-loaded; real mount tests stay opt-in.
+      - run: cargo test --locked
