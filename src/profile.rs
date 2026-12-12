@@ -38,7 +38,7 @@ impl Profile {
             return Err("Selecciona una letra de unidad.".into());
         }
         if self.user.trim().is_empty() || self.user.chars().any(char::is_control) {
-            return Err("Indica el usuario SSH.".into());
+            return Err(crate::locale::tr("Enter the SSH user.", "Indica el usuario SSH.").into());
         }
         if self.host.is_empty()
             || !self
