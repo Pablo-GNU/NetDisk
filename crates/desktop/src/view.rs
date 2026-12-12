@@ -485,7 +485,7 @@ impl App {
         // The letter really mapped, not the saved one, while a drive holds one.
         let letter = self.slots[i].claimed_letter().unwrap_or(p.letter);
         let drive = glyphs::drive(letter, mounted, self.mode == Mode::Dark);
-        let mut info = column![
+        let info = column![
             text(&p.name)
                 .size(17)
                 .font(SEMI)
@@ -498,9 +498,13 @@ impl App {
         ]
         .spacing(4)
         .width(Fill);
+        // Exceptions sit below the identity row, so they never squeeze the text or controls.
+        let mut extra = Column::new().spacing(6);
+        let mut has_extra = false;
         if let Some((note, tone)) = self.status_note(i) {
             let (fg, _) = style::tone(pal, tone);
-            info = info.push(
+            has_extra = true;
+            extra = extra.push(
                 container(
                     row![
                         container(Space::new(7, 7)).style(style::dot(fg)),
@@ -518,7 +522,8 @@ impl App {
             warning: Some(w), ..
         } = &self.slots[i]
         {
-            info = info.push(text(w.as_str()).size(13).color(pal.danger));
+            has_extra = true;
+            extra = extra.push(text(w.as_str()).size(13).color(pal.danger));
         }
         let msg = c.reconnect_on.then_some(Message::Reconnect(i));
         // A write warning is acknowledged by a full-width, spelled-out control of its own.
@@ -581,22 +586,25 @@ impl App {
             l.pick("Edit", "Editar"),
             Some(Message::Edit(i)),
         );
-        // Identity on top; the actions are their own row, centred across the whole card.
+        // [drive | name over address | actions], the actions centred against both lines.
         container(
-            column![row![drive, info].spacing(16).align_y(Vertical::Center),]
-                .push_maybe(acknowledge)
-                .push(
-                    container(
-                        Row::new()
-                            .push_maybe(reconnect)
-                            .push(toggle)
-                            .push(edit)
-                            .spacing(12)
-                            .align_y(Vertical::Center),
-                    )
-                    .center_x(Fill),
-                )
-                .spacing(8),
+            column![
+                row![
+                    drive,
+                    info,
+                    Row::new()
+                        .push_maybe(reconnect)
+                        .push(toggle)
+                        .push(edit)
+                        .spacing(8)
+                        .align_y(Vertical::Center),
+                ]
+                .spacing(16)
+                .align_y(Vertical::Center),
+            ]
+            .push_maybe(has_extra.then_some(extra))
+            .push_maybe(acknowledge)
+            .spacing(8),
         )
         .padding([12, 16])
         .width(Fill)
