@@ -98,7 +98,7 @@ fn pending_mount(app: &App) -> (&Profile, Option<&str>, Option<&str>) {
             password.as_ref().map(|p| p.as_str()),
             fingerprint.as_deref(),
         ),
-        Op::Unmount => panic!("unmount"),
+        Op::Unmount | Op::Reconnect => panic!("not a mount"),
     }
 }
 
@@ -229,7 +229,7 @@ fn editing_mounted_disk_keeps_active_mapping_and_flags_pending_changes() {
     assert_eq!(a.store.profiles()[0].host, "otro.local");
     match &a.slots[0] {
         Slot::Mounted { profile, .. } => assert_eq!(profile.host, "10.0.0.1"),
-        Slot::Idle | Slot::Unconfirmed { .. } => panic!("must stay mounted"),
+        Slot::Idle | Slot::Unconfirmed { .. } | Slot::Lost { .. } => panic!("must stay mounted"),
     }
     assert!(a.has_pending_changes(0));
     assert!(a.notice.as_ref().unwrap().text.contains("sigue montado"));
@@ -648,4 +648,433 @@ fn a_successful_mount_while_closing_does_not_erase_an_earlier_unmount_warning() 
         "{}",
         n.text
     );
+}
+
+// ---- connection loss and reconnect (S2) ----
+
+/// A mount whose link the test can cut and whose release ends as it says.
+struct Link {
+    lost: Arc<AtomicBool>,
+    end: Teardown,
+}
+impl Mount for Link {
+    fn release(self: Box<Self>) -> Teardown {
+        self.end
+    }
+    fn lost(&self) -> bool {
+        self.lost.load(Ordering::SeqCst)
+    }
+}
+
+/// Mounts disk 0 with a link that can be cut and ends as `end`.
+fn linked(profiles: &[String], end: Teardown) -> (App, Dir, Arc<AtomicBool>) {
+    let (mut a, d) = app(profiles);
+    let lost = Arc::new(AtomicBool::new(false));
+    let _ = a.update(Message::Toggle(0));
+    if a.prompt.is_some() {
+        let _ = a.update(Message::PromptInput(Secret::new("vieja")));
+        let _ = a.update(Message::PromptSubmit);
+    }
+    let guard = Guard::new(Box::new(Link {
+        lost: lost.clone(),
+        end,
+    }));
+    let _ = a.update(Message::Finished(0, Outcome::Mounted(guard)));
+    assert!(matches!(a.slots[0], Slot::Mounted { .. }), "setup");
+    (a, d, lost)
+}
+
+fn cut(a: &mut App, lost: &AtomicBool) {
+    lost.store(true, Ordering::SeqCst);
+    let _ = a.update(Message::Tick);
+}
+
+fn is_pending_mount(a: &App) -> bool {
+    matches!(
+        a.pending,
+        Some(Pending {
+            op: Op::Mount { .. },
+            ..
+        })
+    )
+}
+
+#[test]
+fn a_lost_link_shows_the_drive_disconnected_and_keeps_its_letter() {
+    let (mut a, _d, lost) = linked(&[saved("A", 'P'), saved("B", 'Q')], Teardown::Released);
+    let _ = a.update(Message::Tick);
+    assert!(
+        matches!(a.slots[0], Slot::Mounted { .. }) && a.notice.as_ref().is_some_and(|n| !n.error)
+    );
+    cut(&mut a, &lost);
+    assert!(matches!(
+        &a.slots[0],
+        Slot::Lost {
+            guard: Some(_),
+            warning: None,
+            ..
+        }
+    ));
+    assert!(a.pending.is_none() && matches!(a.slots[1], Slot::Idle));
+    let n = a.notice.as_ref().unwrap();
+    assert!(n.error && n.text.contains("Conexión perdida") && n.text.contains("(P:)"));
+    // Disconnected is not released: the letter stays reserved and nothing is mounted.
+    assert!(!a.free_letters(Some(1)).contains(&'P'));
+    let _ = a.update(Message::Tick);
+    assert!(matches!(a.slots[0], Slot::Lost { guard: Some(_), .. }));
+}
+
+#[test]
+fn reconnect_releases_the_old_guard_before_a_fresh_mount_with_the_saved_profile() {
+    let (mut a, _d, lost) = linked(&[saved("A", 'P')], Teardown::Released);
+    cut(&mut a, &lost);
+    let _ = a.update(Message::Reconnect(0));
+    // The old guard was handed to a release; nothing is mounted yet.
+    assert!(matches!(a.slots[0], Slot::Lost { guard: None, .. }));
+    assert!(matches!(
+        a.pending,
+        Some(Pending {
+            op: Op::Reconnect,
+            ..
+        })
+    ));
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(Message::Reconnect(0));
+    assert!(matches!(
+        a.pending,
+        Some(Pending {
+            op: Op::Reconnect,
+            ..
+        })
+    ));
+    let _ = a.update(Message::Reconnected(0, Teardown::Released));
+    assert!(matches!(a.slots[0], Slot::Idle) && is_pending_mount(&a));
+    let (profile, password, fingerprint) = pending_mount(&a);
+    assert_eq!(
+        (profile.host.as_str(), password, fingerprint),
+        ("10.0.0.1", None, None)
+    );
+    let _ = a.update(mounted(0));
+    assert!(matches!(a.slots[0], Slot::Mounted { guard: Some(_), .. }));
+    assert!(
+        a.notice
+            .as_ref()
+            .is_some_and(|n| !n.error && n.text.ends_with("Montado"))
+    );
+}
+
+#[test]
+fn reconnect_asks_again_for_the_password_and_the_host_key_never_reusing_old_ones() {
+    let (mut a, _d, lost) = linked(&[ask("A", 'P')], Teardown::Released);
+    cut(&mut a, &lost);
+    let _ = a.update(Message::Reconnect(0));
+    let _ = a.update(Message::Reconnected(0, Teardown::Released));
+    assert!(a.pending.is_none(), "must ask first");
+    assert!(matches!(&a.prompt, Some(Prompt::Secret { input, .. }) if input.is_empty()));
+    let _ = a.update(Message::PromptSubmit);
+    assert!(
+        a.pending.is_none() && a.prompt.is_some(),
+        "empty Ask password"
+    );
+    let _ = a.update(Message::PromptInput(Secret::new("nueva")));
+    let _ = a.update(Message::PromptSubmit);
+    assert_eq!(pending_mount(&a).1, Some("nueva"));
+    assert_eq!(pending_mount(&a).2, None);
+    // An unpinned host key is asked again; refusing it mounts nothing.
+    let _ = a.update(Message::Finished(0, Outcome::Trust("SHA256:z".into())));
+    assert!(a.pending.is_none() && matches!(a.prompt, Some(Prompt::Trust { .. })));
+    let _ = a.update(Message::PromptCancel);
+    assert!(a.pending.is_none() && matches!(a.slots[0], Slot::Idle));
+    assert!(a.notice.as_ref().unwrap().error);
+}
+
+#[test]
+fn reconnect_of_a_key_disk_offers_the_optional_passphrase_prompt() {
+    let (mut a, _d, lost) = linked(&[keyed("A", 'P')], Teardown::Released);
+    cut(&mut a, &lost);
+    let _ = a.update(Message::Reconnect(0));
+    let _ = a.update(Message::Reconnected(0, Teardown::Released));
+    assert!(matches!(a.prompt, Some(Prompt::Secret { .. })) && a.pending.is_none());
+    let _ = a.update(Message::PromptSubmit);
+    assert_eq!(pending_mount(&a).1, None);
+}
+
+#[test]
+fn a_failed_reconnect_is_reported_and_can_be_retried() {
+    let (mut a, _d, lost) = linked(&[saved("A", 'P')], Teardown::Released);
+    cut(&mut a, &lost);
+    let _ = a.update(Message::Reconnect(0));
+    let _ = a.update(Message::Reconnected(0, Teardown::Released));
+    let _ = a.update(Message::Finished(0, Outcome::Failed("sin ruta".into())));
+    assert!(matches!(a.slots[0], Slot::Idle) && a.pending.is_none() && a.prompt.is_none());
+    let n = a.notice.as_ref().unwrap();
+    assert!(n.error && n.text.contains("sin ruta"));
+    let _ = a.update(Message::Toggle(0));
+    assert!(
+        is_pending_mount(&a),
+        "retry mounts again from the saved profile"
+    );
+    let _ = a.update(mounted(0));
+    assert!(matches!(a.slots[0], Slot::Mounted { .. }));
+}
+
+#[test]
+fn a_release_warning_during_reconnect_stays_visible_until_the_user_proceeds() {
+    let (mut a, _d, lost) = linked(&[saved("A", 'P')], Teardown::Released);
+    cut(&mut a, &lost);
+    let _ = a.update(Message::Reconnect(0));
+    let _ = a.update(Message::Reconnected(
+        0,
+        Teardown::Warning("2 escrituras".into()),
+    ));
+    assert!(
+        a.pending.is_none() && a.prompt.is_none(),
+        "no blind remount"
+    );
+    assert!(matches!(
+        &a.slots[0],
+        Slot::Lost { guard: None, warning: Some(w), .. } if w.contains("2 escrituras")
+    ));
+    let n = a.notice.as_ref().unwrap();
+    assert!(
+        n.error && n.text.contains("no se puede garantizar") && n.text.contains("2 escrituras")
+    );
+    let _ = a.update(Message::Tick);
+    assert!(a.pending.is_none() && matches!(a.slots[0], Slot::Lost { .. }));
+    assert!(!a.free_letters(None).contains(&'P'));
+    // Explicit acknowledgement proceeds through the standard mount flow.
+    let _ = a.update(Message::Reconnect(0));
+    assert!(is_pending_mount(&a) && matches!(a.slots[0], Slot::Idle));
+}
+
+#[test]
+fn a_warned_drive_can_be_acknowledged_with_desmontar_without_mounting() {
+    let (mut a, _d, lost) = linked(&[saved("A", 'P')], Teardown::Released);
+    cut(&mut a, &lost);
+    let _ = a.update(Message::Reconnect(0));
+    let _ = a.update(Message::Reconnected(0, Teardown::Warning("x".into())));
+    let _ = a.update(Message::Toggle(0));
+    assert!(a.pending.is_none() && a.prompt.is_none() && matches!(a.slots[0], Slot::Idle));
+}
+
+#[test]
+fn an_unconfirmed_reconnect_release_keeps_the_letter_reserved_and_blocks_everything() {
+    let (mut a, _d, lost) = linked(&[saved("A", 'P')], Teardown::Released);
+    cut(&mut a, &lost);
+    let _ = a.update(Message::Reconnect(0));
+    let _ = a.update(Message::Reconnected(
+        0,
+        Teardown::Unconfirmed("hilo".into()),
+    ));
+    assert!(matches!(a.slots[0], Slot::Unconfirmed { .. }) && a.pending.is_none());
+    assert!(
+        a.notice
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("No se pudo confirmar")
+    );
+    assert!(!a.free_letters(None).contains(&'P'));
+    let _ = a.update(Message::Reconnect(0));
+    let _ = a.update(Message::Toggle(0));
+    assert!(a.pending.is_none() && matches!(a.slots[0], Slot::Unconfirmed { .. }));
+}
+
+#[test]
+fn desmontar_releases_a_lost_drive_and_reports_the_real_outcome() {
+    let (mut a, _d, lost) = linked(&[saved("A", 'P')], Teardown::Released);
+    cut(&mut a, &lost);
+    let _ = a.update(Message::Toggle(0));
+    assert!(matches!(
+        a.pending,
+        Some(Pending {
+            op: Op::Unmount,
+            ..
+        })
+    ));
+    assert!(matches!(a.slots[0], Slot::Lost { guard: None, .. }));
+    let _ = a.update(Message::Unmounted(0, Teardown::Warning("1".into())));
+    assert!(matches!(a.slots[0], Slot::Idle) && a.pending.is_none());
+    assert!(
+        a.notice
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("no se puede garantizar")
+    );
+}
+
+#[test]
+fn closing_wins_over_a_reconnect_in_flight_and_nothing_is_remounted() {
+    let (mut a, _d, lost) = linked(&[ask("A", 'P')], Teardown::Released);
+    cut(&mut a, &lost);
+    let _ = a.update(Message::Reconnect(0));
+    let _ = a.update(Message::CloseRequest);
+    let _ = a.update(Message::Reconnected(0, Teardown::Released));
+    assert!(a.pending.is_none() && a.prompt.is_none() && matches!(a.slots[0], Slot::Idle));
+    // The same with a mount that needs no prompt.
+    let (mut a, _d, lost) = linked(&[saved("A", 'P')], Teardown::Released);
+    cut(&mut a, &lost);
+    let _ = a.update(Message::Reconnect(0));
+    let _ = a.update(Message::CloseRequest);
+    let _ = a.update(Message::Reconnected(0, Teardown::Released));
+    assert!(a.pending.is_none() && matches!(a.slots[0], Slot::Idle));
+}
+
+#[test]
+fn closing_releases_a_lost_drive_and_ignores_reconnect_requests() {
+    let (mut a, _d, lost) = linked(&[saved("A", 'P')], Teardown::Released);
+    cut(&mut a, &lost);
+    let _ = a.update(Message::CloseRequest);
+    assert!(matches!(a.slots[0], Slot::Lost { guard: None, .. }));
+    let _ = a.update(Message::Reconnect(0));
+    assert!(a.pending.is_none());
+    let _ = a.update(Message::Unmounted(0, Teardown::Released));
+    assert!(matches!(a.slots[0], Slot::Idle));
+}
+
+#[test]
+fn closing_while_the_reconnect_prompt_is_open_never_mounts() {
+    let (mut a, _d, lost) = linked(&[ask("A", 'P')], Teardown::Released);
+    cut(&mut a, &lost);
+    let _ = a.update(Message::Reconnect(0));
+    let _ = a.update(Message::Reconnected(0, Teardown::Released));
+    assert!(a.prompt.is_some());
+    let _ = a.update(Message::CloseRequest);
+    let _ = a.update(Message::PromptSubmit);
+    assert!(a.prompt.is_none() && a.pending.is_none());
+}
+
+#[test]
+fn stale_and_conflicting_reconnect_events_change_nothing() {
+    let (mut a, _d, lost) = linked(&[saved("A", 'P'), saved("B", 'Q')], Teardown::Released);
+    // Not lost: reconnect and its results are ignored.
+    let _ = a.update(Message::Reconnect(0));
+    let _ = a.update(Message::Reconnected(0, Teardown::Released));
+    let _ = a.update(Message::Reconnected(1, Teardown::Released));
+    let _ = a.update(Message::Reconnect(9));
+    assert!(matches!(a.slots[0], Slot::Mounted { guard: Some(_), .. }) && a.pending.is_none());
+    assert!(matches!(a.slots[1], Slot::Idle));
+    // A drive that is being unmounted is not marked lost by a late tick.
+    let _ = a.update(Message::Toggle(0));
+    cut(&mut a, &lost);
+    assert!(matches!(a.slots[0], Slot::Mounted { guard: None, .. }));
+    let _ = a.update(Message::Unmounted(0, Teardown::Released));
+    // A late reconnect result for an idle slot never mounts.
+    let _ = a.update(Message::Reconnected(0, Teardown::Released));
+    assert!(a.pending.is_none() && matches!(a.slots[0], Slot::Idle));
+}
+
+#[test]
+fn another_drive_cannot_start_while_a_reconnect_is_pending() {
+    let (mut a, _d, lost) = linked(&[saved("A", 'P'), saved("B", 'Q')], Teardown::Released);
+    cut(&mut a, &lost);
+    let _ = a.update(Message::Reconnect(0));
+    let _ = a.update(Message::Toggle(1));
+    assert!(matches!(
+        a.pending,
+        Some(Pending {
+            index: 0,
+            op: Op::Reconnect
+        })
+    ));
+    assert!(matches!(a.slots[1], Slot::Idle));
+}
+
+/// Mounts every disk with a cuttable link; returns the flags.
+fn linked_all(profiles: &[String]) -> (App, Dir, Vec<Arc<AtomicBool>>) {
+    let (mut a, d) = app(profiles);
+    let mut flags = Vec::new();
+    for i in 0..profiles.len() {
+        let lost = Arc::new(AtomicBool::new(false));
+        let _ = a.update(Message::Toggle(i));
+        let guard = Guard::new(Box::new(Link {
+            lost: lost.clone(),
+            end: Teardown::Released,
+        }));
+        let _ = a.update(Message::Finished(i, Outcome::Mounted(guard)));
+        flags.push(lost);
+    }
+    (a, d, flags)
+}
+
+#[test]
+fn closing_waits_for_every_lost_drive_still_releasing_and_keeps_their_warnings() {
+    let (mut a, _d, flags) = linked_all(&[saved("A", 'P'), saved("B", 'Q'), saved("C", 'R')]);
+    for f in &flags[..2] {
+        f.store(true, Ordering::SeqCst);
+    }
+    let _ = a.update(Message::Tick);
+    let _ = a.update(Message::CloseRequest);
+    assert!(a.closing, "two lost drives are still releasing");
+    let _ = a.update(Message::Unmounted(0, Teardown::Warning("uno".into())));
+    assert!(a.closing, "one lost drive is still releasing");
+    let _ = a.update(Message::Unmounted(2, Teardown::Released));
+    assert!(a.closing, "the other lost drive is still releasing");
+    let _ = a.update(Message::Unmounted(1, Teardown::Warning("dos".into())));
+    assert!(!a.closing, "every release ended");
+    let n = a.notice.as_ref().unwrap();
+    assert!(
+        n.error && n.text.contains("(uno)") && n.text.contains("(dos)"),
+        "{}",
+        n.text
+    );
+}
+
+#[test]
+fn an_acknowledged_lost_drive_does_not_hold_closing_back() {
+    let (mut a, _d, lost) = linked(&[saved("A", 'P')], Teardown::Released);
+    cut(&mut a, &lost);
+    let _ = a.update(Message::Reconnect(0));
+    let _ = a.update(Message::Reconnected(0, Teardown::Warning("x".into())));
+    let _ = a.update(Message::CloseRequest);
+    assert!(!a.closing, "nothing is left to release");
+}
+
+#[test]
+fn a_stale_reconnect_result_never_touches_another_operation_on_the_same_disk() {
+    let (mut a, _d, lost) = linked(&[saved("A", 'P')], Teardown::Released);
+    cut(&mut a, &lost);
+    // Desmontar is in flight; a reconnect result nobody waits for must be ignored.
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(Message::Reconnected(0, Teardown::Released));
+    assert!(matches!(
+        a.pending,
+        Some(Pending {
+            op: Op::Unmount,
+            ..
+        })
+    ));
+    assert!(matches!(a.slots[0], Slot::Lost { guard: None, .. }));
+    let _ = a.update(Message::Unmounted(0, Teardown::Released));
+    assert!(a.pending.is_none() && matches!(a.slots[0], Slot::Idle));
+}
+
+#[test]
+fn a_stale_unmount_result_does_not_clear_a_pending_remount() {
+    let (mut a, _d, lost) = linked(&[saved("A", 'P')], Teardown::Released);
+    cut(&mut a, &lost);
+    let _ = a.update(Message::Reconnect(0));
+    let _ = a.update(Message::Reconnected(0, Teardown::Released));
+    assert!(is_pending_mount(&a));
+    let _ = a.update(Message::Unmounted(0, Teardown::Released));
+    assert!(is_pending_mount(&a) && matches!(a.slots[0], Slot::Idle));
+}
+
+#[test]
+fn the_release_warning_stays_on_the_slot_after_the_banner_is_replaced() {
+    let (mut a, _d, lost) = linked(&[saved("A", 'P'), saved("B", 'Q')], Teardown::Released);
+    cut(&mut a, &lost);
+    let _ = a.update(Message::Reconnect(0));
+    let _ = a.update(Message::Reconnected(
+        0,
+        Teardown::Warning("3 escrituras".into()),
+    ));
+    let _ = a.update(Message::Edit(1));
+    let _ = a.update(Message::Dismiss);
+    assert!(a.notice.is_none());
+    assert!(matches!(
+        &a.slots[0],
+        Slot::Lost { warning: Some(w), .. } if w.contains("3 escrituras") && w.contains("no se puede garantizar")
+    ));
 }

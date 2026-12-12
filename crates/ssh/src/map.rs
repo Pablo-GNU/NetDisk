@@ -110,10 +110,54 @@ pub(crate) fn map_err(error: SftpError) -> io::Error {
     io::Error::new(kind, text)
 }
 
+/// Whether `error` proves the transport or SFTP channel is gone. A slow reply
+/// (`Timeout`) and every ordinary status (not found, permission, EOF, failure) are not.
+pub(crate) fn connection_lost(error: &SftpError) -> bool {
+    match error {
+        SftpError::IO(_) | SftpError::UnexpectedBehavior(_) => true,
+        SftpError::Status(s) => matches!(
+            s.status_code,
+            StatusCode::NoConnection | StatusCode::ConnectionLost
+        ),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use russh_sftp::protocol::{FileMode, Status};
+
+    #[test]
+    fn only_transport_failures_count_as_connection_loss() {
+        let status = |status_code| {
+            SftpError::Status(Status {
+                id: 1,
+                status_code,
+                error_message: String::new(),
+                language_tag: String::new(),
+            })
+        };
+        for lost in [
+            SftpError::IO("eof".into()),
+            SftpError::UnexpectedBehavior("session closed".into()),
+            status(StatusCode::ConnectionLost),
+            status(StatusCode::NoConnection),
+        ] {
+            assert!(connection_lost(&lost), "{lost:?}");
+        }
+        for fine in [
+            SftpError::Timeout,
+            SftpError::UnexpectedPacket,
+            status(StatusCode::Eof),
+            status(StatusCode::NoSuchFile),
+            status(StatusCode::PermissionDenied),
+            status(StatusCode::Failure),
+            status(StatusCode::OpUnsupported),
+        ] {
+            assert!(!connection_lost(&fine), "{fine:?}");
+        }
+    }
 
     #[test]
     fn root_translation_and_scope() {

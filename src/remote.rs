@@ -5,6 +5,8 @@
 //! remote root; callers must pass paths accepted by [`check_path`].
 
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
 use crate::profile::Profile;
@@ -48,6 +50,10 @@ pub struct Space {
     pub free: u64,
 }
 
+/// Set once a connection is known to be gone; it holds no connection, so keeping it
+/// never keeps a session, runtime or handle alive. Reading it never blocks.
+pub type LostFlag = Arc<AtomicBool>;
+
 /// Open file. Offsets are 64-bit; implementations may be called concurrently.
 pub trait Handle: Send + Sync {
     /// Reads at `offset`; returns 0 only at end of file.
@@ -69,6 +75,11 @@ pub trait Remote: Send + Sync {
     fn rename(&self, from: &str, to: &str, replace: bool) -> io::Result<()>;
     /// Volume space; `Unsupported` when the server cannot report it.
     fn space(&self) -> io::Result<Space>;
+    /// Becomes true when the connection dropped or the file channel died (not on
+    /// ordinary errors such as permission or not found). Never reset.
+    fn lost_flag(&self) -> LostFlag {
+        LostFlag::default()
+    }
 }
 
 /// Accepts `/` or `/a/b`: no empty, `.` or `..` components, NUL or `\`.
@@ -120,12 +131,21 @@ pub enum Teardown {
 /// A mounted drive living on the thread that mounted it.
 pub trait Unmount {
     fn unmount(self) -> Teardown;
+    /// The connection-loss flag of the remote behind this drive, if it has one.
+    fn lost_flag(&self) -> Option<LostFlag> {
+        None
+    }
 }
 
 /// A mounted drive that can travel between threads. `release` reports how it
 /// ended; dropping it instead still unmounts, but reports nothing.
 pub trait Mount: Send {
     fn release(self: Box<Self>) -> Teardown;
+    /// The connection behind the drive is gone, though the drive letter may still exist.
+    /// Cheap and nonblocking.
+    fn lost(&self) -> bool {
+        false
+    }
 }
 
 /// Mounts a profile with an optional password and optional accepted host-key

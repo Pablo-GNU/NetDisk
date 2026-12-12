@@ -15,6 +15,8 @@ use zeroize::Zeroizing;
 
 pub const PROMPT_INPUT: &str = "prompt-input";
 pub const NAME_INPUT: &str = "name-input";
+/// Reading each mount's loss flag is an atomic load; this only bounds how stale it is.
+const LINK_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Text that must never reach logs: `Debug` prints nothing of it.
 #[derive(Clone)]
@@ -83,6 +85,12 @@ pub enum Message {
     TrustAccept,
     Finished(usize, Outcome),
     Unmounted(usize, Teardown),
+    /// Polls every mount's cheap connection-loss flag.
+    Tick,
+    /// Reconnect a drive whose connection was lost (or acknowledge its release warning).
+    Reconnect(usize),
+    /// The lost drive's old guard ended; only a clean release continues to a fresh mount.
+    Reconnected(usize, Teardown),
     /// A mount nobody was waiting for ended; it never owned a slot.
     Orphan(Teardown),
     /// The window asked to close; mounts are released before exiting.
@@ -105,12 +113,22 @@ pub enum Slot {
     Unconfirmed {
         profile: Profile,
     },
+    /// The connection died but the drive letter may still exist and the guard is still
+    /// owned: the letter stays reserved until a release ends. `guard` is `None` only while
+    /// releasing, or after a release that ended with `warning`, which must be acknowledged.
+    Lost {
+        profile: Profile,
+        guard: Option<Box<dyn Mount>>,
+        warning: Option<String>,
+    },
 }
 
 impl Slot {
     fn claimed_letter(&self) -> Option<char> {
         match self {
-            Slot::Mounted { profile, .. } | Slot::Unconfirmed { profile } => Some(profile.letter),
+            Slot::Mounted { profile, .. }
+            | Slot::Unconfirmed { profile }
+            | Slot::Lost { profile, .. } => Some(profile.letter),
             Slot::Idle => None,
         }
     }
@@ -125,6 +143,8 @@ pub enum Op {
         fingerprint: Option<String>,
     },
     Unmount,
+    /// Releasing the guard of a lost drive before a fresh mount.
+    Reconnect,
 }
 
 pub struct Pending {
@@ -171,7 +191,7 @@ pub struct App {
     pub selected: Option<usize>,
     pub notice: Option<Notice>,
     /// The window asked to close and mounts are still being released.
-    closing: bool,
+    pub(crate) closing: bool,
     /// A release during closing ended with a warning: stay open to show it.
     close_warned: bool,
 }
@@ -207,6 +227,7 @@ impl App {
                 _ => None,
             }),
             window::close_requests().map(|_| Message::CloseRequest),
+            iced::time::every(LINK_POLL).map(|_| Message::Tick),
         ])
     }
 
@@ -271,6 +292,7 @@ impl App {
                     | Message::Edit(_)
                     | Message::Submit
                     | Message::Toggle(_)
+                    | Message::Reconnect(_)
                     | Message::Dismiss
             )
         {
@@ -278,7 +300,11 @@ impl App {
         }
         if matches!(
             message,
-            Message::Create | Message::Edit(_) | Message::Submit | Message::Toggle(_)
+            Message::Create
+                | Message::Edit(_)
+                | Message::Submit
+                | Message::Toggle(_)
+                | Message::Reconnect(_)
         ) {
             self.notice = None;
         }
@@ -328,6 +354,9 @@ impl App {
                 self.unmounted(i, teardown);
                 return self.settle();
             }
+            Message::Tick => self.poll_links(),
+            Message::Reconnect(i) => return self.reconnect(i),
+            Message::Reconnected(i, teardown) => return self.reconnected(i, teardown),
             Message::Orphan(teardown) => self.orphan(teardown),
             Message::CloseRequest => return self.close_request(),
             Message::Dismiss => self.notice = None,
@@ -412,7 +441,17 @@ impl App {
         {
             return Task::none();
         }
-        if let Slot::Mounted { guard, .. } = &mut self.slots[i] {
+        if let Slot::Lost {
+            guard: None,
+            warning: Some(_),
+            ..
+        } = self.slots[i]
+        {
+            // Desmontar acknowledges the warning; nothing is mounted.
+            self.slots[i] = Slot::Idle;
+            return Task::none();
+        }
+        if let Slot::Mounted { guard, .. } | Slot::Lost { guard, .. } = &mut self.slots[i] {
             let Some(guard) = guard.take() else {
                 return Task::none();
             };
@@ -555,17 +594,14 @@ impl App {
     }
 
     fn unmounted(&mut self, i: usize, teardown: Teardown) {
-        if self.pending.as_ref().is_some_and(|p| p.index == i) {
-            self.pending = None;
-        }
-        // Only the slot that was unmounting ends here; anything else is stale.
-        if !matches!(self.slots[i], Slot::Mounted { guard: None, .. }) {
-            return;
-        }
-        let Slot::Mounted { profile, .. } = std::mem::replace(&mut self.slots[i], Slot::Idle)
-        else {
+        // Only the slot that was unmounting ends here; anything else is stale and must
+        // not clear whatever else is pending for the same disk.
+        let Some(profile) = self.take_releasing(i) else {
             return;
         };
+        if matches!(&self.pending, Some(p) if p.index == i && matches!(p.op, Op::Unmount)) {
+            self.pending = None;
+        }
         let label = format!("{} ({}:)", profile.name, profile.letter);
         let (text, error) = describe(&label, &teardown);
         if matches!(teardown, Teardown::Unconfirmed(_)) {
@@ -576,6 +612,128 @@ impl App {
         } else if !self.closing {
             self.info(text);
         }
+    }
+
+    /// The profile of slot `i` when its guard is out for release (and the slot becomes
+    /// idle); `None` for any other slot, so stale results change nothing.
+    fn take_releasing(&mut self, i: usize) -> Option<Profile> {
+        if !matches!(
+            self.slots[i],
+            Slot::Mounted { guard: None, .. }
+                | Slot::Lost {
+                    guard: None,
+                    warning: None,
+                    ..
+                }
+        ) {
+            return None;
+        }
+        match std::mem::replace(&mut self.slots[i], Slot::Idle) {
+            Slot::Mounted { profile, .. } | Slot::Lost { profile, .. } => Some(profile),
+            _ => None,
+        }
+    }
+
+    /// Marks drives whose connection died; a drive being released is left alone.
+    fn poll_links(&mut self) {
+        if self.closing {
+            return;
+        }
+        for i in 0..self.slots.len() {
+            let Slot::Mounted {
+                guard: Some(guard), ..
+            } = &self.slots[i]
+            else {
+                continue;
+            };
+            if !guard.lost() {
+                continue;
+            }
+            let Slot::Mounted { profile, guard } =
+                std::mem::replace(&mut self.slots[i], Slot::Idle)
+            else {
+                continue;
+            };
+            let label = format!("{} ({}:)", profile.name, profile.letter);
+            self.slots[i] = Slot::Lost {
+                profile,
+                guard,
+                warning: None,
+            };
+            self.fail(format!(
+                "{label} · Conexión perdida con el servidor. Pulsa Reconectar o Desmontar; las escrituras pendientes no se reenvían."
+            ));
+        }
+    }
+
+    /// Tears the old guard down off the UI thread first; the new mount starts only from
+    /// `reconnected`, after a clean release.
+    fn reconnect(&mut self, i: usize) -> Task<Message> {
+        if self.closing || self.pending.is_some() || self.prompt.is_some() || i >= self.slots.len()
+        {
+            return Task::none();
+        }
+        match &mut self.slots[i] {
+            Slot::Lost {
+                guard: None,
+                warning: Some(_),
+                ..
+            } => {
+                // The warning was shown; proceeding is the acknowledgement.
+                self.slots[i] = Slot::Idle;
+                self.toggle(i)
+            }
+            Slot::Lost {
+                guard: guard @ Some(_),
+                ..
+            } => {
+                let Some(guard) = guard.take() else {
+                    return Task::none();
+                };
+                self.pending = Some(Pending {
+                    index: i,
+                    op: Op::Reconnect,
+                });
+                Task::perform(release(guard), move |t| Message::Reconnected(i, t))
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn reconnected(&mut self, i: usize, teardown: Teardown) -> Task<Message> {
+        // Only the reconnect release of this very disk may end here.
+        let waited =
+            matches!(&self.pending, Some(p) if p.index == i && matches!(p.op, Op::Reconnect));
+        if !waited || i >= self.slots.len() {
+            return Task::none();
+        }
+        self.pending = None;
+        let Some(profile) = self.take_releasing(i) else {
+            return Task::none();
+        };
+        let label = format!("{} ({}:)", profile.name, profile.letter);
+        let (text, error) = describe(&label, &teardown);
+        match teardown {
+            // Closing wins: the drive is gone and nothing is mounted again.
+            Teardown::Released if self.closing => return self.settle(),
+            Teardown::Released => return self.toggle(i),
+            Teardown::Warning(_) if self.closing => {}
+            Teardown::Warning(_) => {
+                let warning = format!("{text} Pulsa Reconocer y reconectar para continuar.");
+                self.problem(warning.clone());
+                self.slots[i] = Slot::Lost {
+                    profile,
+                    guard: None,
+                    warning: Some(warning),
+                };
+                return Task::none();
+            }
+            Teardown::Unconfirmed(_) => self.slots[i] = Slot::Unconfirmed { profile },
+        }
+        if error {
+            self.problem(text);
+        }
+        self.settle()
     }
 
     /// A mount nobody waited for was released: only a problem is worth showing.
@@ -604,7 +762,7 @@ impl App {
         self.prompt = None;
         let mut releases = Vec::new();
         for (i, slot) in self.slots.iter_mut().enumerate() {
-            if let Slot::Mounted { guard, .. } = slot {
+            if let Slot::Mounted { guard, .. } | Slot::Lost { guard, .. } = slot {
                 if let Some(guard) = guard.take() {
                     releases.push(Task::perform(release(guard), move |t| {
                         Message::Unmounted(i, t)
@@ -617,8 +775,9 @@ impl App {
     }
 
     fn settle(&mut self) -> Task<Message> {
-        let busy =
-            self.pending.is_some() || self.slots.iter().any(|s| matches!(s, Slot::Mounted { .. }));
+        let busy = self.pending.is_some()
+            || (self.slots.iter())
+                .any(|s| matches!(s, Slot::Mounted { .. } | Slot::Lost { warning: None, .. }));
         if !self.closing || busy {
             return Task::none();
         }

@@ -12,11 +12,14 @@ mod xfer;
 use std::future::Future;
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use netdisk::profile::Profile;
-use netdisk::remote::{self, DirEntry, Metadata, MountError, OpenMode, Remote, Space, check_path};
+use netdisk::remote::{
+    self, DirEntry, LostFlag, Metadata, MountError, OpenMode, Remote, Space, check_path,
+};
 use russh::client;
 use russh::keys::PrivateKeyWithHashAlg;
 use russh_sftp::client::error::Error as SftpError;
@@ -26,13 +29,32 @@ use russh_sftp::protocol::{FileAttributes, SftpHandle, StatusCode};
 use tokio::runtime::Runtime;
 
 use auth::{Credentials, credentials};
-use map::{join_root, map_err, metadata, open_flags, parent_and_name, valid_name, within};
+use map::{
+    connection_lost, join_root, map_err, metadata, open_flags, parent_and_name, valid_name, within,
+};
 use trust::{Verdict, Verifier, load_pins, pin_key};
 use xfer::{WINDOW, check_range, chunk_size, read_pipelined, write_pipelined};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT_SECS: u64 = 60;
+
+/// How connection loss is watched. The SSH transport is checked every `tick` (an atomic
+/// read; the existing 30 s keepalive ends it when the peer goes silent); every
+/// `probe_every` ticks one bounded `stat` of the root checks the SFTP channel, which
+/// also covers idle drives. Two probes in a row without an answer count as lost.
+#[derive(Clone, Copy)]
+struct Timing {
+    tick: Duration,
+    probe_every: u32,
+    probe_timeout: Duration,
+}
+
+const WATCH: Timing = Timing {
+    tick: Duration::from_secs(2),
+    probe_every: 5,
+    probe_timeout: Duration::from_secs(15),
+};
 
 fn failed(text: impl Into<String>) -> MountError {
     MountError::Failed(text.into())
@@ -76,7 +98,11 @@ pub fn connect(
     match rt.block_on(open(profile, creds, verifier)) {
         Ok(mut session) => {
             session.rt = Some(rt);
-            Ok(Arc::new(SshRemote(Arc::new(session))))
+            let session = Arc::new(session);
+            if let Some(rt) = &session.rt {
+                rt.spawn(watch(Arc::downgrade(&session), WATCH));
+            }
+            Ok(Arc::new(SshRemote(session)))
         }
         Err(e) => {
             rt.shutdown_background();
@@ -189,8 +215,55 @@ async fn open(
         statvfs: has(russh_sftp::extensions::STATVFS, "2"),
         sftp: Arc::new(sftp),
         root,
+        lost: LostFlag::default(),
         ssh: Mutex::new(Some(ssh)),
     })
+}
+
+enum Probe {
+    Alive,
+    Slow,
+    Lost,
+}
+
+/// One bounded round trip: only transport failures or silence say anything.
+async fn probe(sftp: &RawSftpSession, root: &str, limit: Duration) -> Probe {
+    match tokio::time::timeout(limit, sftp.stat(root)).await {
+        Err(_) | Ok(Err(SftpError::Timeout)) => Probe::Slow,
+        Ok(Err(e)) if connection_lost(&e) => Probe::Lost,
+        Ok(_) => Probe::Alive,
+    }
+}
+
+/// Sets the session's loss flag once and ends. It holds the session only while checking
+/// (never across a wait) and ends when the session is gone.
+async fn watch(session: Weak<Session>, timing: Timing) {
+    let (mut ticks, mut slow) = (0u32, 0u32);
+    loop {
+        tokio::time::sleep(timing.tick).await;
+        let Some(s) = session.upgrade() else { return };
+        let closed = (s.ssh.lock().unwrap_or_else(|e| e.into_inner()).as_ref())
+            .is_some_and(|ssh| ssh.is_closed());
+        let (sftp, root, lost) = (s.sftp.clone(), s.root.clone(), s.lost.clone());
+        drop(s);
+        ticks += 1;
+        let state = if closed {
+            Probe::Lost
+        } else if ticks % timing.probe_every == 0 {
+            probe(&sftp, &root, timing.probe_timeout).await
+        } else {
+            continue;
+        };
+        slow = if matches!(state, Probe::Slow) {
+            slow + 1
+        } else {
+            0
+        };
+        if matches!(state, Probe::Lost) || slow >= 2 {
+            lost.store(true, Ordering::SeqCst);
+            return;
+        }
+    }
 }
 
 struct Session {
@@ -203,6 +276,8 @@ struct Session {
     posix_rename: bool,
     fsync: bool,
     statvfs: bool,
+    /// Set by [`watch`]; never reset.
+    lost: LostFlag,
     /// Keeps the SSH connection open.
     ssh: Mutex<Option<client::Handle<Verifier>>>,
 }
@@ -519,6 +594,10 @@ impl Remote for SshRemote {
         })
     }
 
+    fn lost_flag(&self) -> LostFlag {
+        self.0.lost.clone()
+    }
+
     fn space(&self) -> io::Result<Space> {
         let s = &self.0;
         let unsupported = || {
@@ -741,6 +820,7 @@ mod tests {
             posix_rename: false,
             fsync: false,
             statvfs: false,
+            lost: Default::default(),
             ssh: Mutex::new(None),
         }
     }
@@ -828,5 +908,117 @@ mod tests {
             "SSH_FXP_OPEN must not be sent"
         );
         assert!(seen.lock().unwrap().contains(&7));
+    }
+
+    const FAST: Timing = Timing {
+        tick: Duration::from_millis(5),
+        probe_every: 1,
+        probe_timeout: Duration::from_millis(40),
+    };
+
+    fn runtime() -> Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// Server that answers every request after `init` with an SFTP status `code`.
+    fn serve_status(rt: &Runtime, mut server: tokio::io::DuplexStream, code: u8) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        rt.spawn(async move {
+            loop {
+                let mut len = [0u8; 4];
+                if server.read_exact(&mut len).await.is_err() {
+                    return;
+                }
+                let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+                if server.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let mut reply = if body[0] == 1 {
+                    vec![2, 0, 0, 0, 3]
+                } else {
+                    let mut r = vec![101u8]; // SSH_FXP_STATUS
+                    r.extend_from_slice(&body[1..5]);
+                    r.extend_from_slice(&[0, 0, 0, code]);
+                    r.extend_from_slice(&[0; 8]); // empty message and language tag
+                    r
+                };
+                let mut packet = (reply.len() as u32).to_be_bytes().to_vec();
+                packet.append(&mut reply);
+                if server.write_all(&packet).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    fn watched(
+        client: tokio::io::DuplexStream,
+        start: impl FnOnce(&Runtime, &Arc<Session>),
+    ) -> (Arc<Session>, crate::remote::LostFlag) {
+        let rt = runtime();
+        let session = Arc::new(synthetic_session(rt, client));
+        start(session.rt.as_ref().unwrap(), &session);
+        let flag = session.lost.clone();
+        session
+            .rt
+            .as_ref()
+            .unwrap()
+            .spawn(watch(Arc::downgrade(&session), FAST));
+        (session, flag)
+    }
+
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(std::time::Instant::now() < end, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn an_idle_dead_sftp_channel_is_flagged_and_the_watcher_retains_nothing() {
+        let (client, server) = tokio::io::duplex(1024);
+        drop(server); // the channel dies; nobody sends a request
+        let (session, flag) = watched(client, |_, _| {});
+        wait_for("loss flag", || flag.load(Ordering::SeqCst));
+        let weak = Arc::downgrade(&session);
+        drop(session);
+        wait_for("session released", || weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn ordinary_filesystem_errors_are_never_a_disconnect() {
+        // 1 EOF, 2 no such file, 3 permission denied, 4 failure.
+        for code in [1, 2, 3, 4] {
+            let (client, server) = tokio::io::duplex(1024);
+            let (session, flag) = watched(client, |rt, session| {
+                serve_status(rt, server, code);
+                session
+                    .run(async { session.sftp.init().await.map(|_| ()).map_err(map_err) })
+                    .unwrap();
+            });
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(!flag.load(Ordering::SeqCst), "status {code} is not a loss");
+            drop(session);
+        }
+    }
+
+    #[test]
+    fn a_silent_server_is_lost_after_repeated_probe_timeouts() {
+        let (client, _server) = tokio::io::duplex(1024);
+        let (_session, flag) = watched(client, |_, _| {});
+        wait_for("loss flag", || flag.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_session_reports_its_flag_through_remote() {
+        let (client, _server) = tokio::io::duplex(1024);
+        let session = Arc::new(synthetic_session(runtime(), client));
+        let remote = SshRemote(session.clone());
+        assert!(Arc::ptr_eq(&remote.lost_flag(), &session.lost));
     }
 }

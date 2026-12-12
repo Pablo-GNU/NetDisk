@@ -14,7 +14,9 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
 use netdisk::profile::{Auth, Profile, Store};
-use netdisk::remote::{Mount, MountError, Teardown, Unmount};
+use std::sync::Arc;
+
+use netdisk::remote::{LostFlag, Mount, MountError, Remote, Teardown, Unmount};
 use zeroize::Zeroizing;
 
 const WINFSP_DLL: &str = if cfg!(target_arch = "aarch64") {
@@ -32,6 +34,8 @@ const WINFSP_DLL: &str = if cfg!(target_arch = "aarch64") {
 /// returns how it ended. Dropping the guard does the same but discards the result.
 /// The guard holds only channels and a join handle, so it is `Send` without `unsafe`.
 struct Owned {
+    /// Only the flag of the value's connection, never the connection itself.
+    lost: Option<LostFlag>,
     stop: Option<mpsc::Sender<()>>,
     ended: mpsc::Receiver<Teardown>,
     thread: Option<JoinHandle<()>>,
@@ -47,14 +51,14 @@ impl Owned {
     where
         E: Send + 'static,
     {
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), E>>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<Option<LostFlag>, E>>();
         let (stop, stop_rx) = mpsc::channel::<()>();
         let (ended_tx, ended) = mpsc::channel::<Teardown>();
         let thread = thread::Builder::new()
             .name("netdisk-mount".into())
             .spawn(move || match make() {
                 Ok(value) => {
-                    if ready_tx.send(Ok(())).is_ok() {
+                    if ready_tx.send(Ok(value.lost_flag())).is_ok() {
                         // Returns when the guard drops its sender.
                         let _ = stop_rx.recv();
                     }
@@ -65,13 +69,17 @@ impl Owned {
                 }
             })
             .map_err(|e| lost(format!("No se pudo iniciar el montaje: {e}")))?;
-        let guard = Self {
+        let mut guard = Self {
+            lost: None,
             stop: Some(stop),
             ended,
             thread: Some(thread),
         };
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(guard),
+            Ok(Ok(lost)) => {
+                guard.lost = lost;
+                Ok(guard)
+            }
             Ok(Err(e)) => Err(e),
             Err(_) => Err(lost("El montaje terminó de forma inesperada.".to_owned())),
         }
@@ -79,6 +87,10 @@ impl Owned {
 }
 
 impl Mount for Owned {
+    fn lost(&self) -> bool {
+        (self.lost.as_ref()).is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
     fn release(mut self: Box<Self>) -> Teardown {
         self.stop.take();
         // Disconnected without a result: the owner thread died before finishing.
@@ -101,6 +113,28 @@ impl Drop for Owned {
             let _ = thread.join();
         }
     }
+}
+
+/// A mounted drive that also exposes the connection-loss flag of its remote.
+struct Linked<D>(D, LostFlag);
+
+impl<D: Unmount> Unmount for Linked<D> {
+    fn unmount(self) -> Teardown {
+        self.0.unmount()
+    }
+    fn lost_flag(&self) -> Option<LostFlag> {
+        Some(self.1.clone())
+    }
+}
+
+/// Mounts `remote` as the drive of `profile`, keeping only its loss flag next to the drive.
+fn mount_remote(
+    profile: &Profile,
+    remote: Arc<dyn Remote>,
+) -> Result<Linked<impl Unmount + use<>>, MountError> {
+    let flag = remote.lost_flag();
+    let drive = netdisk_drive::mount(profile, remote).map_err(MountError::Failed)?;
+    Ok(Linked(drive, flag))
 }
 
 /// `%LOCALAPPDATA%\NetDisk`, created when missing. Inherits the user-only ACL of the
@@ -240,7 +274,7 @@ fn mount(
             );
             // Authentication is over: do not keep the secret while the drive is mounted.
             drop(secret);
-            netdisk_drive::mount(&profile, remote?).map_err(MountError::Failed)
+            mount_remote(&profile, remote?)
         },
         MountError::Failed,
     )?;
@@ -381,6 +415,42 @@ mod tests {
         assert!(matches!(result, Err(MountError::Failed(t)) if t.contains("inesperada")));
     }
 
+    struct Flagged(netdisk::remote::LostFlag);
+    impl Unmount for Flagged {
+        fn unmount(self) -> Teardown {
+            Teardown::Released
+        }
+        fn lost_flag(&self) -> Option<netdisk::remote::LostFlag> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn guard_reports_its_values_loss_flag_and_keeps_it_only_while_it_lives() {
+        let flag = netdisk::remote::LostFlag::default();
+        let f = flag.clone();
+        let guard =
+            Owned::start(move || Ok::<_, MountError>(Flagged(f)), MountError::Failed).unwrap();
+        assert!(!Mount::lost(&guard));
+        flag.store(true, SeqCst);
+        assert!(Mount::lost(&guard));
+        assert_eq!(Box::new(guard).release(), Teardown::Released);
+        assert_eq!(
+            Arc::strong_count(&flag),
+            1,
+            "nothing keeps the flag after release"
+        );
+        let plain = Owned::start(|| Ok::<_, MountError>(Plain), MountError::Failed).unwrap();
+        assert!(!Mount::lost(&plain), "a value without a flag is never lost");
+    }
+
+    struct Plain;
+    impl Unmount for Plain {
+        fn unmount(self) -> Teardown {
+            Teardown::Released
+        }
+    }
+
     #[test]
     fn app_dir_requires_an_absolute_local_app_data() {
         assert!(app_dir(None).unwrap_err().contains("LOCALAPPDATA"));
@@ -436,13 +506,17 @@ mod live {
             .collect()
     }
 
-    struct Listener(Memory);
+    /// Server-side handles of every live connection, so the test can cut them.
+    type Cuts = Arc<Mutex<Vec<russh::server::Handle>>>;
+
+    struct Listener(Memory, Cuts);
 
     impl Server for Listener {
         type Handler = Login;
         fn new_client(&mut self, _: Option<SocketAddr>) -> Login {
             Login {
                 file: self.0.clone(),
+                cuts: self.1.clone(),
                 channels: HashMap::new(),
             }
         }
@@ -450,6 +524,7 @@ mod live {
 
     struct Login {
         file: Memory,
+        cuts: Cuts,
         channels: HashMap<ChannelId, Channel<Msg>>,
     }
 
@@ -484,6 +559,7 @@ mod live {
             match (name, self.channels.remove(&id)) {
                 ("sftp", Some(channel)) => {
                     session.channel_success(id)?;
+                    self.cuts.lock().unwrap().push(session.handle());
                     let sftp = Sftp {
                         file: self.file.clone(),
                         listed: false,
@@ -726,8 +802,12 @@ mod live {
             ..Default::default()
         });
         let served = memory.clone();
+        let cuts = Cuts::default();
+        let cut_list = cuts.clone();
         rt.spawn(async move {
-            let _ = Listener(served).run_on_socket(config, &listener).await;
+            let _ = Listener(served, cut_list)
+                .run_on_socket(config, &listener)
+                .await;
         });
 
         // Isolated pin file: nothing under %LOCALAPPDATA% or Credential Manager.
@@ -758,21 +838,22 @@ mod live {
             other => panic!("se esperaba pedir confianza, no {:?}", other.err()),
         }
 
-        let guard = {
-            let (profile, hosts, fingerprint) =
-                (profile.clone(), hosts.clone(), fingerprint.clone());
+        // Mounts like the app does; `accepted` is the fingerprint the user confirmed.
+        let mount_it = |accepted: Option<String>| {
+            let (profile, hosts) = (profile.clone(), hosts.clone());
             Owned::start(
                 move || {
                     let secret = secret();
                     let remote =
-                        netdisk_ssh::connect(&profile, Some(&secret), Some(&fingerprint), &hosts)?;
+                        netdisk_ssh::connect(&profile, Some(&secret), accepted.as_deref(), &hosts)?;
                     drop(secret);
-                    netdisk_drive::mount(&profile, remote).map_err(MountError::Failed)
+                    mount_remote(&profile, remote)
                 },
                 MountError::Failed,
             )
             .unwrap_or_else(|e| panic!("montaje fallido: {e:?}"))
         };
+        let guard = mount_it(Some(fingerprint.clone()));
         let path = PathBuf::from(format!("{letter}:\\payload.bin"));
 
         // Server -> Windows.
@@ -789,6 +870,33 @@ mod live {
         eventually("la escritura llega al servidor", || {
             *memory.lock().unwrap() == replacement
         });
+
+        // Cut the server side of the connection (loopback only): the loss is detected
+        // while the drive is idle, and the letter is not released by that alone.
+        assert!(!guard.lost());
+        let handles: Vec<_> = cuts.lock().unwrap().drain(..).collect();
+        for handle in handles {
+            let _ = rt.block_on(handle.disconnect(
+                russh::Disconnect::ByApplication,
+                "".into(),
+                "".into(),
+            ));
+        }
+        eventually("se detecta la desconexion", || guard.lost());
+        assert!(
+            unsafe { GetLogicalDrives() } & (1 << (letter as u8 - b'A')) != 0,
+            "la unidad sigue presente hasta liberarla"
+        );
+
+        // Reconnect: release the old guard first, then mount again on the same letter
+        // (the host key is already pinned, so no confirmation is needed).
+        assert_eq!(Box::new(guard).release(), Teardown::Released);
+        eventually("la letra se libera", || unsafe {
+            GetLogicalDrives() & (1 << (letter as u8 - b'A')) == 0
+        });
+        let guard = mount_it(None);
+        assert!(!guard.lost());
+        assert_eq!(std::fs::read(&path).unwrap(), replacement);
 
         // Unmount: the letter is released and every write is confirmed.
         assert_eq!(Box::new(guard).release(), Teardown::Released);

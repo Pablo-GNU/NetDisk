@@ -182,6 +182,34 @@ impl App {
                     op: Op::Unmount,
                 }),
             ) if *index == i => ("Desmontando…".to_owned(), true),
+            (
+                _,
+                Some(Pending {
+                    index,
+                    op: Op::Reconnect,
+                }),
+            ) if *index == i => ("Reconectando…".to_owned(), false),
+            (
+                Slot::Lost {
+                    profile,
+                    warning: None,
+                    ..
+                },
+                _,
+            ) => (
+                format!(
+                    "Desconectado · {}: sin conexión con el servidor",
+                    profile.letter
+                ),
+                false,
+            ),
+            (Slot::Lost { profile, .. }, _) => (
+                format!(
+                    "Desconectado · {}: escrituras sin confirmar",
+                    profile.letter
+                ),
+                false,
+            ),
             (Slot::Mounted { profile, .. }, _) if self.has_pending_changes(i) => (
                 format!("Montado en {}: · cambios sin aplicar", profile.letter),
                 true,
@@ -198,6 +226,10 @@ impl App {
         };
         let mounted = matches!(self.slots[i], Slot::Mounted { .. });
         let unconfirmed = matches!(self.slots[i], Slot::Unconfirmed { .. });
+        let lost = match &self.slots[i] {
+            Slot::Lost { warning, .. } => Some(warning.is_some()),
+            _ => None,
+        };
         let access = match p.auth {
             Auth::Key(_) => "Clave privada",
             Auth::Saved(_) => "Contraseña guardada",
@@ -218,6 +250,13 @@ impl App {
         )
         .center(Length::Fixed(46.0))
         .style(style::drive(mounted));
+        // The release warning belongs to the disk: it stays here when the banner changes.
+        let warning = match &self.slots[i] {
+            Slot::Lost {
+                warning: Some(w), ..
+            } => Some(text(w.as_str()).size(13).color(style::DANGER)),
+            _ => None,
+        };
         let info = column![
             text(&p.name).size(16).font(SEMI),
             text(address(p))
@@ -244,14 +283,34 @@ impl App {
             .spacing(10)
             .align_y(Vertical::Center),
         ]
+        .push_maybe(warning)
         .spacing(4)
         .width(Fill);
         let toggle = button_for(
-            if mounted { "Desmontar" } else { "Montar" },
-            if mounted { Kind::Secondary } else { Kind::Soft },
+            if mounted || lost.is_some() {
+                "Desmontar"
+            } else {
+                "Montar"
+            },
+            if mounted || lost.is_some() {
+                Kind::Secondary
+            } else {
+                Kind::Soft
+            },
             (ready && !unconfirmed).then_some(Message::Toggle(i)),
         )
         .width(112);
+        let reconnect = lost.map(|warned| {
+            button_for(
+                if warned {
+                    "Reconocer y reconectar"
+                } else {
+                    "Reconectar"
+                },
+                Kind::Primary,
+                ready.then_some(Message::Reconnect(i)),
+            )
+        });
         let edit = button_for(
             "Editar",
             if self.selected == Some(i) {
@@ -265,7 +324,12 @@ impl App {
             row![
                 icon,
                 info,
-                column![toggle, edit].spacing(6).align_x(iced::Center)
+                Column::new()
+                    .push_maybe(reconnect)
+                    .push(toggle)
+                    .push(edit)
+                    .spacing(6)
+                    .align_x(iced::Center)
             ]
             .spacing(12)
             .align_y(Vertical::Center),
