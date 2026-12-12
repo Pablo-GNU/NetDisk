@@ -1918,6 +1918,26 @@ fn a_disks_own_mount_is_not_an_external_collision() {
     assert_eq!(a.store.profiles()[0].letter, 'P');
 }
 
+#[test]
+fn an_in_flight_mount_does_not_excuse_a_letter_windows_now_uses() {
+    let (mut a, d) = app(&[keyed("A", 'D')]);
+    a.drives = d_used;
+    let _ = a.update(Message::Toggle(0));
+    let _ = a.update(Message::ConflictAuto);
+    let _ = a.update(Message::PromptSubmit);
+    assert_eq!(mounting_letter(&a), 'Z');
+    let _ = a.update(Message::Edit(0));
+    let _ = a.update(Message::Letter('Z'));
+    let before = file(&d);
+    a.drives = d_z_used; // Windows shows Z: the attempt is not an established mapping.
+    let _ = a.update(Message::Submit);
+    assert_eq!(file(&d), before);
+    assert_eq!(a.store.profiles()[0].letter, 'D');
+    assert!(matches!(&a.panel, Panel::Edit { error: Some(e), .. }
+        if e == "La letra Z: ya no está disponible. Elige otra letra."));
+    assert_eq!(mounting_letter(&a), 'Z');
+}
+
 // ---- Theme: preference, persistence, switching, contrast ----
 
 fn scratch() -> Dir {

@@ -368,15 +368,13 @@ impl App {
 
     /// Whether `letter` cannot be mapped for disk `index` (`None`: a new disk) right now:
     /// used by Windows, saved for another disk (mounted or not), mapped by another disk in
-    /// any state, or claimed by another mount in flight. The disk's own active mapping or
-    /// in-flight mount is not a collision, though Windows shows it as used.
+    /// any state, or claimed by another mount in flight. Only the disk's own established
+    /// mapping is not a collision, though Windows shows it as used; its own attempt in
+    /// flight proves nothing, so Windows' bit still counts.
     fn taken(&self, used: u32, index: Option<usize>, letter: char) -> bool {
         let other = |i: usize| Some(i) != index;
-        let own = index.is_some_and(|i| {
-            self.slots.get(i).and_then(Slot::claimed_letter) == Some(letter)
-                || matches!(&self.pending, Some(Pending { index: p, op: Op::Mount { profile, .. } })
-                    if *p == i && profile.letter == letter)
-        });
+        let own =
+            index.is_some_and(|i| self.slots.get(i).and_then(Slot::claimed_letter) == Some(letter));
         !letter.is_ascii_uppercase()
             || (used >> (letter as u32 - 'A' as u32) & 1 == 1 && !own)
             || (self.store.profiles().iter().enumerate())
