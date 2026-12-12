@@ -117,7 +117,19 @@ fn icon_button<'a>(
     tip: &'a str,
     msg: Option<Message>,
 ) -> Ui<'a> {
-    let side = (size * 2.0).max(48.0);
+    icon_button_sized(p, symbol, size, (size * 2.0).max(48.0), kind, tip, msg)
+}
+
+/// Same, with an explicit square target (the compact action row of a card).
+fn icon_button_sized<'a>(
+    p: Pal,
+    symbol: Symbol,
+    size: f32,
+    side: f32,
+    kind: Kind,
+    tip: &'a str,
+    msg: Option<Message>,
+) -> Ui<'a> {
     let face = container(glyphs::glyph(
         symbol,
         size,
@@ -142,12 +154,12 @@ fn icon_button<'a>(
 impl App {
     pub fn view(&self) -> Ui<'_> {
         let mut page = stack![column![self.header(), self.main()]];
-        // The licenses window is only a reading layer: a prompt always sits above it.
-        if self.licenses {
-            page = page.push(opaque(self.licenses_modal()));
-        }
+        // One overlay at a time. The licenses window is only a reading layer: a prompt takes
+        // its place, and the licenses (still open in the state) reappear once it is answered.
         if let Some(prompt) = &self.prompt {
             page = page.push(opaque(self.modal(prompt)));
+        } else if self.licenses {
+            page = page.push(opaque(self.licenses_modal()));
         }
         page.into()
     }
@@ -508,58 +520,59 @@ impl App {
         {
             info = info.push(text(w.as_str()).size(13).color(pal.danger));
         }
-        let reconnect = c.reconnect.map(|warned| {
-            let msg = c.reconnect_on.then_some(Message::Reconnect(i));
-            if warned {
-                // Acknowledging unconfirmed writes is spelled out, not left to a tooltip.
-                let color = glyph_color(pal, Kind::Primary, msg.is_some());
-                button(
-                    row![
-                        glyphs::glyph(Symbol::Reconnect, 22.0, color),
-                        text(l.pick("Acknowledge and reconnect", "Reconocer y reconectar"))
-                            .size(13)
-                            .font(SEMI)
-                    ]
-                    .spacing(8)
-                    .align_y(Vertical::Center),
-                )
-                .padding([12, 14])
-                .style(style::action(pal, Kind::Primary))
-                .on_press_maybe(msg)
-                .into()
-            } else {
-                icon_button(
-                    pal,
-                    Symbol::Reconnect,
-                    24.0,
-                    Kind::Primary,
-                    l.pick("Reconnect", "Reconectar"),
-                    msg,
-                )
-            }
+        let msg = c.reconnect_on.then_some(Message::Reconnect(i));
+        // A write warning is acknowledged by a full-width, spelled-out control of its own.
+        let acknowledge = (c.reconnect == Some(true)).then(|| {
+            let color = glyph_color(pal, Kind::Primary, msg.is_some());
+            button(
+                row![
+                    glyphs::glyph(Symbol::Reconnect, 22.0, color),
+                    text(l.pick("Acknowledge and reconnect", "Reconocer y reconectar"))
+                        .size(13)
+                        .font(SEMI)
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center),
+            )
+            .width(Fill)
+            .padding([10, 14])
+            .style(style::action(pal, Kind::Primary))
+            .on_press_maybe(msg.clone())
+        });
+        let side = 40.0;
+        let reconnect = (c.reconnect == Some(false)).then(|| {
+            icon_button_sized(
+                pal,
+                Symbol::Reconnect,
+                22.0,
+                side,
+                Kind::Primary,
+                l.pick("Reconnect", "Reconectar"),
+                msg,
+            )
         });
         let toggle = match c.toggle {
-            Toggle::Mount => icon_button(
-                pal,
-                Symbol::Mount,
-                24.0,
-                Kind::Soft,
-                l.pick("Mount", "Montar"),
-                c.toggle_on.then_some(Message::Toggle(i)),
-            ),
-            Toggle::Unmount => icon_button(
-                pal,
+            Toggle::Mount => (Symbol::Mount, Kind::Soft, l.pick("Mount", "Montar")),
+            Toggle::Unmount => (
                 Symbol::Unmount,
-                24.0,
                 Kind::Secondary,
                 l.pick("Unmount", "Desmontar"),
-                c.toggle_on.then_some(Message::Toggle(i)),
             ),
         };
-        let edit = icon_button(
+        let toggle = icon_button_sized(
+            pal,
+            toggle.0,
+            22.0,
+            side,
+            toggle.1,
+            toggle.2,
+            c.toggle_on.then_some(Message::Toggle(i)),
+        );
+        let edit = icon_button_sized(
             pal,
             Symbol::Edit,
-            24.0,
+            22.0,
+            side,
             if self.selected == Some(i) {
                 Kind::Selected
             } else {
@@ -568,21 +581,24 @@ impl App {
             l.pick("Edit", "Editar"),
             Some(Message::Edit(i)),
         );
+        // Identity on top; the actions are their own row, centred across the whole card.
         container(
-            row![
-                drive,
-                info,
-                Row::new()
-                    .push_maybe(reconnect)
-                    .push(toggle)
-                    .push(edit)
-                    .spacing(8)
-                    .align_y(Vertical::Center),
-            ]
-            .spacing(16)
-            .align_y(Vertical::Center),
+            column![row![drive, info].spacing(16).align_y(Vertical::Center),]
+                .push_maybe(acknowledge)
+                .push(
+                    container(
+                        Row::new()
+                            .push_maybe(reconnect)
+                            .push(toggle)
+                            .push(edit)
+                            .spacing(12)
+                            .align_y(Vertical::Center),
+                    )
+                    .center_x(Fill),
+                )
+                .spacing(8),
         )
-        .padding([14, 16])
+        .padding([12, 16])
         .width(Fill)
         .style(style::entry(pal, self.selected == Some(i)))
         .into()

@@ -2700,3 +2700,23 @@ fn card_buttons_keep_the_old_safety_gating() {
     let c = a.controls(0);
     assert!(!c.toggle_on && !c.reconnect_on);
 }
+
+fn layers(a: &App) -> usize {
+    a.view().as_widget().children().len()
+}
+
+#[test]
+fn licenses_and_a_late_prompt_never_render_as_two_overlays() {
+    let (mut a, _d) = app(&[ask("A", 'P')]);
+    assert_eq!(layers(&a), 1);
+    let _ = a.update(Message::Licenses);
+    assert_eq!(layers(&a), 2);
+    tray(&mut a, Action::Mount(0)); // a prompt arrives while licenses are open
+    assert!(a.licenses && matches!(a.prompt, Some(Prompt::Secret { .. })));
+    assert_eq!(layers(&a), 2, "prompt replaces the licenses overlay");
+    let _ = a.update(Message::Escape); // the prompt answers first
+    assert!(a.prompt.is_none() && a.licenses);
+    assert_eq!(layers(&a), 2);
+    let _ = a.update(Message::Escape); // then the licenses
+    assert!(!a.licenses && a.pending.is_none() && matches!(a.slots[0], Slot::Idle));
+}
