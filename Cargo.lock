@@ -2637,7 +2637,7 @@ dependencies = [
 
 [[package]]
 name = "netdisk"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2647,7 +2647,7 @@ dependencies = [
 
 [[package]]
 name = "netdisk-desktop"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "iced",
  "netdisk",
@@ -2665,7 +2665,7 @@ dependencies = [
 
 [[package]]
 name = "netdisk-drive"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "netdisk",
  "widestring",
@@ -2677,7 +2677,7 @@ dependencies = [
 
 [[package]]
 name = "netdisk-ssh"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "futures-util",
  "netdisk",

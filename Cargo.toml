@@ -4,11 +4,12 @@ default-members = [".", "crates/ssh", "crates/drive", "crates/desktop"]
 resolver = "3"
 
 [workspace.package]
+version = "1.0.0"
 license = "GPL-3.0-only"
 
 [package]
 name = "netdisk"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 license.workspace = true
 
