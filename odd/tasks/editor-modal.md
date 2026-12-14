@@ -8,7 +8,7 @@ S2. “Quiero que el iniciar la aplicación con windows haga que aparezca en la 
 
 ## Tasks
 T1 S1 | worker | done | editor as modal, narrow window, layout tests, README | (this commit); window 780×680, min 720×620; largest form 607 px fits with 13 spare; desktop 170 passed, full 250 passed, fmt + release build OK; no live visual check
-T2 S2 | worker | pending | start hidden from Windows startup, installer arg, tests, README |
+T2 S2 | worker | done | start hidden from Windows startup, installer arg, tests, README | (this commit); desktop 176 passed, full 256 passed, fmt + release OK; Windows probe: no visible window with --background, tray click restored painted 780×680 panel; installer not compiled locally
 
 ## Log
 L1 Necesito modificar algo.
@@ -17,3 +17,4 @@ L1 Necesito modificar algo.
 
 2 - Quiero que el iniciar la aplicación con windows haga que aparezca en la barra de tareas donde el reloj pero no abierta en primer plano, es decir, que inicie oculta.
 L2 T1: Windows builds from WSL use CARGO_TARGET_DIR=%LOCALAPPDATA%\netdisk-target and a temporary libclang 18.1.1 in %TEMP%\netdisk-llvm-4b4bac21-… via WSLENV. RED 5 expected failures, GREEN 170 desktop; parent spot check 161+9 passed. Header "Language"/"Theme" captions dropped to fit the narrow window. Startup no longer opens the first disk's editor; a successful save closes the modal.
+L3 T2: RED 3 hidden-state failures + parser failure, GREEN. Tray now starts before the iced application so initial visibility follows tray_ready. Real sign-in startup and manual tray clicks not observed. Risk: item 5 (installer startup shortcut arguments).

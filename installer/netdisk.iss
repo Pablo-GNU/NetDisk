@@ -33,7 +33,7 @@ Type: files; Name: "{commonstartup}\NetDisk.lnk"; Tasks: not startup
 
 [Icons]
 Name: "{commonprograms}\NetDisk"; Filename: "{app}\netdisk.exe"
-Name: "{commonstartup}\NetDisk"; Filename: "{app}\netdisk.exe"; Tasks: startup
+Name: "{commonstartup}\NetDisk"; Filename: "{app}\netdisk.exe"; Parameters: "--background"; Tasks: startup
 
 [Code]
 var

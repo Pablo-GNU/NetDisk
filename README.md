@@ -6,7 +6,11 @@ Mounts SSH/SFTP folders as Windows drive letters, with a desktop panel to list, 
 
 Download `NetDisk-Setup-1.0.0.exe` and its `.sha256` file from **GitHub Releases**. Compare the checksum with `Get-FileHash .\NetDisk-Setup-1.0.0.exe -Algorithm SHA256`. The installer is **unsigned**: SmartScreen or UAC may show an unknown publisher. If you trust the download and the checksum matches, choose **More info → Run anyway** when available and approve the administrator prompt.
 
-Setup installs NetDisk in Program Files, adds a Start menu shortcut and optionally starts it with Windows for all users. It bundles the [official WinFsp 2.1 MSI](https://github.com/winfsp/winfsp/releases/tag/v2.1) (WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos) and installs it only if WinFsp is missing. Uninstalling NetDisk from Windows Settings leaves WinFsp installed for other applications.
+Setup installs NetDisk in Program Files and adds a Start menu shortcut. Opening that shortcut or double-clicking `netdisk.exe` shows the panel.
+
+If you select **Start NetDisk with Windows (all users)**, the startup shortcut runs `netdisk.exe --background` at sign-in. Only the notification-area icon appears, with no window or taskbar button. Left-click the icon or choose **Open** to see the panel. If the icon is unavailable or stops working, NetDisk shows the panel instead.
+
+Setup bundles the [official WinFsp 2.1 MSI](https://github.com/winfsp/winfsp/releases/tag/v2.1) (WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos) and installs it only if WinFsp is missing. Uninstalling NetDisk from Windows Settings leaves WinFsp installed for other applications.
 
 ## Build from source
 

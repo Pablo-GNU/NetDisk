@@ -1194,6 +1194,66 @@ fn tray(a: &mut App, action: Action) {
 }
 
 #[test]
+fn background_start_keeps_the_panel_hidden_until_tray_open() {
+    let (mut a, _d) = app(&[ask("A", 'P')]);
+    a.tray_ready = true;
+    let window = crate::initial_window(&mut a, true);
+    assert!(!window.visible && a.hidden);
+    let _ = a.update(Message::Tick);
+    assert!(a.hidden);
+    tray(&mut a, Action::Open);
+    assert!(!a.hidden && a.tray_ready);
+    assert_eq!(a.store.profiles()[0].name, "A");
+}
+
+#[test]
+fn background_start_without_a_tray_shows_the_error_in_the_panel() {
+    let (a, _d) = app(&[]);
+    let (mut a, _task) = a.with_tray(Err("no tray".into()));
+    let window = crate::initial_window(&mut a, true);
+    assert!(window.visible && !a.hidden && !a.tray_ready);
+    assert!(
+        a.notice
+            .is_some_and(|n| n.error && n.text.contains("no tray"))
+    );
+}
+
+#[test]
+fn losing_the_tray_after_background_start_shows_the_panel() {
+    let (mut a, _d) = app(&[]);
+    a.tray_ready = true;
+    let _ = crate::initial_window(&mut a, true);
+    assert!(a.hidden);
+    tray(&mut a, Action::Failed("lost".into()));
+    assert!(!a.hidden && !a.tray_ready);
+    assert!(a.notice.is_some_and(|n| n.error && n.text.contains("lost")));
+}
+
+#[test]
+fn a_mount_error_after_background_start_shows_the_panel() {
+    let (mut a, _d) = app(&[saved("A", 'P')]);
+    a.tray_ready = true;
+    let _ = crate::initial_window(&mut a, true);
+    tray(&mut a, Action::Mount(0));
+    assert!(a.hidden && is_pending_mount(&a));
+    let _ = a.update(Message::Finished(0, Outcome::Failed("offline".into())));
+    assert!(!a.hidden && a.tray_ready);
+    assert!(
+        a.notice
+            .is_some_and(|n| n.error && n.text.contains("offline"))
+    );
+}
+
+#[test]
+fn normal_start_shows_the_panel_even_with_a_working_tray() {
+    let (mut a, _d) = app(&[]);
+    a.tray_ready = true;
+    let window = crate::initial_window(&mut a, false);
+    assert!(window.visible && !a.hidden);
+    assert!(!window.exit_on_close_request);
+}
+
+#[test]
 fn x_hides_the_window_and_releases_nothing() {
     let (mut a, _d) = mounted_app(&[saved("A", 'P')]);
     a.tray_ready = true;

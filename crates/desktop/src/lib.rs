@@ -30,27 +30,32 @@ pub fn init_language() -> Language {
     lang
 }
 
-pub fn run(store: Store, mount: MountFn) -> iced::Result {
+fn initial_window(app: &mut App, background: bool) -> window::Settings {
+    app.hidden = background && app.tray_ready;
+    window::Settings {
+        visible: !app.hidden,
+        size: view::DEFAULT_SIZE,
+        min_size: Some(view::MIN_SIZE),
+        exit_on_close_request: false,
+        icon: tray::window_icon(),
+        ..Default::default()
+    }
+}
+
+pub fn run(store: Store, mount: MountFn, background: bool) -> iced::Result {
+    let theme = theme::Preference::in_local_app_data(std::env::var_os("LOCALAPPDATA"));
+    let language = language::Preference::in_local_app_data(std::env::var_os("LOCALAPPDATA"));
+    let app = App::new(store, mount)
+        .with_theme(theme)
+        .with_language(language);
+    // Know whether the tray works before deciding the window's initial visibility.
+    let lang = app.lang;
+    let (mut app, actions) = app.with_tray(tray::Tray::start(lang));
+
     iced::application("NetDisk", App::update, App::view)
         .subscription(App::subscription)
         .theme(App::theme)
         .style(App::appearance)
-        .window(window::Settings {
-            size: view::DEFAULT_SIZE,
-            min_size: Some(view::MIN_SIZE),
-            exit_on_close_request: false,
-            icon: tray::window_icon(),
-            ..Default::default()
-        })
-        .run_with(move || {
-            let theme = theme::Preference::in_local_app_data(std::env::var_os("LOCALAPPDATA"));
-            let language =
-                language::Preference::in_local_app_data(std::env::var_os("LOCALAPPDATA"));
-            let app = App::new(store, mount)
-                .with_theme(theme)
-                .with_language(language);
-            // The tray starts in the language the panel shows.
-            let lang = app.lang;
-            app.with_tray(tray::Tray::start(lang))
-        })
+        .window(initial_window(&mut app, background))
+        .run_with(move || (app, actions))
 }

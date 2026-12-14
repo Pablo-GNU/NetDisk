@@ -361,6 +361,10 @@ fn fail(text: &str) -> ! {
     std::process::exit(1)
 }
 
+fn background_requested(args: impl Iterator<Item = OsString>) -> bool {
+    args.skip(1).any(|arg| arg == "--background")
+}
+
 fn main() {
     // Before anything that can fail, so even startup errors speak the remembered language.
     netdisk_desktop::init_language();
@@ -375,7 +379,8 @@ fn main() {
                 )
             ))
         });
-    if let Err(e) = netdisk_desktop::run(store, mount) {
+    let background = background_requested(std::env::args_os());
+    if let Err(e) = netdisk_desktop::run(store, mount, background) {
         fail(&format!(
             "{}\n\n{e}",
             tr(
@@ -412,6 +417,15 @@ mod tests {
         fn unmount(self) -> Teardown {
             Teardown::Warning("1 archivos sin confirmar".into())
         }
+    }
+
+    #[test]
+    fn only_an_explicit_background_argument_hides_the_panel() {
+        let parse = |args: &[&str]| background_requested(args.iter().map(OsString::from));
+        assert!(!parse(&["netdisk.exe"]));
+        assert!(!parse(&["--background", "--other", "--background=false"]));
+        assert!(parse(&["netdisk.exe", "--background"]));
+        assert!(parse(&["netdisk.exe", "--other", "--background"]));
     }
 
     fn is_send<T: Send>() {}
