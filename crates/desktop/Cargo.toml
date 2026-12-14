@@ -18,8 +18,10 @@ iced = { version = "0.13.1", default-features = false, features = ["advanced", "
 rfd = "0.15"
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 
-# Only for the opt-in loopback integration test in src/main.rs; all already locked.
 [dev-dependencies]
+# Inspect the actual exit and mount actions produced by iced Tasks.
+iced_runtime = "0.13.2"
+# Only for the opt-in loopback integration test in src/main.rs; all already locked.
 rand = "0.10"
 russh = { version = "0.66.1", default-features = false, features = ["ring", "key-rsa", "key-ecdsa", "key-encryption", "cipher-aes-ctr", "cipher-aes-gcm"] }
 russh-sftp = "4"

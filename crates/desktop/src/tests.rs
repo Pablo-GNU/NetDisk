@@ -470,6 +470,7 @@ fn recording(
 #[test]
 fn mount_runs_on_a_dedicated_thread() {
     let out = block_on(mount_off_ui(
+        Session::default(),
         recording,
         stored(&ask("A", 'P')),
         None,
@@ -1251,6 +1252,83 @@ fn normal_start_shows_the_panel_even_with_a_working_tray() {
     let window = crate::initial_window(&mut a, false);
     assert!(window.visible && !a.hidden);
     assert!(!window.exit_on_close_request);
+}
+
+fn task_actions(task: iced::Task<Message>) -> Vec<iced_runtime::Action<Message>> {
+    use iced::futures::StreamExt;
+    block_on(iced_runtime::task::into_stream(task).unwrap().collect())
+}
+
+#[test]
+fn session_end_releases_all_before_returning_and_exits_even_with_a_warning() {
+    static RELEASES: AtomicUsize = AtomicUsize::new(0);
+
+    struct Disk(char);
+    impl Mount for Disk {
+        fn lost(&self) -> bool {
+            self.0 == 'Q'
+        }
+        fn release(self: Box<Self>) -> Teardown {
+            RELEASES.fetch_add(1, Ordering::SeqCst);
+            if self.lost() {
+                Teardown::Unconfirmed("offline".into())
+            } else {
+                Teardown::Warning("write failed".into())
+            }
+        }
+    }
+
+    for (background, hide) in [(false, false), (false, true), (true, false)] {
+        let (base, _d) = app(&[saved("A", 'P'), saved("B", 'Q')]);
+        let mut a = App::new(base.store, |p, _, _| Ok(Box::new(Disk(p.letter))));
+        a.drives = no_drives;
+        a.tray_ready = true;
+        let _ = crate::initial_window(&mut a, background);
+        for i in 0..2 {
+            let mut effects = task_actions(a.update(Message::Toggle(i)));
+            let Some(iced_runtime::Action::Output(message)) = effects.pop() else {
+                panic!("expected a mount result");
+            };
+            let _ = a.update(message);
+        }
+        if !background {
+            let _ = a.update(Message::Tick);
+            assert!(matches!(a.slots[1], Slot::Lost { .. }));
+        }
+        if hide {
+            let _ = a.update(Message::CloseRequest);
+        }
+        // An existing Quit confirmation (including a native one) cannot veto shutdown.
+        if !background {
+            tray(&mut a, Action::Quit);
+            assert_eq!(asking(&a), Some((Purpose::Quit, 0)));
+            assert_eq!(a.native.is_some(), hide);
+        }
+        assert!(guards_kept(&a));
+        assert_eq!(RELEASES.load(Ordering::SeqCst), 0);
+        let end = a.session.listen();
+        a.session.end();
+        assert_eq!(RELEASES.swap(0, Ordering::SeqCst), 2);
+        let mut events = task_actions(end);
+        let Some(iced_runtime::Action::Output(message)) = events.pop() else {
+            panic!("expected a shutdown message");
+        };
+        let effects = task_actions(a.update(message));
+        assert!(matches!(&effects[..], [iced_runtime::Action::Exit]));
+        assert!(a.prompt.is_none() && a.native.is_none());
+        assert_eq!(a.hidden, background || hide);
+        assert!(!guards_kept(&a));
+        a.session.end();
+        assert_eq!(RELEASES.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn session_end_without_mounts_exits_even_without_a_tray() {
+    let (mut a, _d) = app(&[]);
+    let effects = task_actions(a.update(Message::EndSession));
+    assert!(matches!(&effects[..], [iced_runtime::Action::Exit]));
+    assert!(a.prompt.is_none() && a.native.is_none());
 }
 
 #[test]

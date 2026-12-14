@@ -8,7 +8,10 @@ AppPublisherURL=https://github.com/Pablo-GNU/NetDisk
 AppVersion={#NetDiskVersion}
 DefaultDirName={autopf}\NetDisk
 PrivilegesRequired=admin
-CloseApplications=yes
+; Restart Manager first requests a graceful shutdown. Only force a nonresponsive
+; instance holding the installed executable (notably 1.1.0), never by process name.
+CloseApplications=force
+CloseApplicationsFilter=netdisk.exe
 RestartApplications=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible

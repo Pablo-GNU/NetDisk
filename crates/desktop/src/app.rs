@@ -1,5 +1,5 @@
-//! Application state and its update loop. Pure state transitions: the only
-//! effects are the `Task`s returned by `update`, which tests never run.
+//! Application state and its update loop. Native session end must also be able to
+//! release mounts synchronously, without waiting for the iced event loop.
 
 use crate::form::{Field, Form, LETTERS, Method};
 use crate::language::{self, say};
@@ -13,7 +13,7 @@ use netdisk::profile::{Auth, Profile, Store};
 use netdisk::remote::{Mount, MountError, MountFn, Teardown};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use zeroize::Zeroizing;
 
@@ -38,6 +38,89 @@ impl Secret {
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Secret(..)")
+    }
+}
+
+/// Both Windows message threads can receive WM_ENDSESSION. Neither may return while
+/// another thread is still releasing a drive, including a normal unmount in flight.
+/// Keep weak references so the UI remains the sole owner during ordinary operation.
+#[derive(Clone, Default)]
+pub(crate) struct Session(Arc<Mutex<SessionState>>);
+
+#[derive(Default)]
+struct SessionState {
+    mounts: Vec<Weak<Mutex<Option<Box<dyn Mount>>>>>,
+    ending: bool,
+    exit: Option<oneshot::Sender<()>>,
+}
+
+struct Tracked(Arc<Mutex<Option<Box<dyn Mount>>>>);
+
+impl Mount for Tracked {
+    fn lost(&self) -> bool {
+        self.0
+            .try_lock()
+            .is_ok_and(|guard| guard.as_ref().is_some_and(|m| m.lost()))
+    }
+
+    fn release(self: Box<Self>) -> Teardown {
+        // Hold the lock through release (including the owner thread join), not just take().
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take().map_or(Teardown::Released, |m| m.release())
+    }
+}
+
+impl Session {
+    /// Register before calling MountFn: shutdown must also cover a mount that has not
+    /// reached its slot yet, even if its Finished message never reaches iced.
+    fn mount(
+        &self,
+        make: impl FnOnce() -> Result<Box<dyn Mount>, MountError>,
+    ) -> Result<Box<dyn Mount>, MountError> {
+        let tracked = Tracked(Arc::default());
+        let mut guard = tracked.0.lock().unwrap();
+        {
+            let mut state = self.0.lock().unwrap();
+            if state.ending {
+                return Err(MountError::Failed(String::new()));
+            }
+            state.mounts.retain(|m| m.strong_count() != 0);
+            state.mounts.push(Arc::downgrade(&tracked.0));
+        }
+        *guard = Some(make()?);
+        drop(guard);
+        Ok(Box::new(tracked))
+    }
+
+    pub(crate) fn listen(&self) -> Task<Message> {
+        let (tx, rx) = oneshot::channel();
+        self.0.lock().unwrap().exit = Some(tx);
+        Task::perform(rx, |_| Message::EndSession)
+    }
+
+    pub(crate) fn ending(&self) -> bool {
+        self.0.lock().unwrap().ending
+    }
+
+    pub(crate) fn end(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.ending = true;
+        // As with explicit Quit, release in parallel so flush deadlines don't add up.
+        // Keep the session locked until every worker finishes, even on duplicate requests.
+        thread::scope(|scope| {
+            let workers: Vec<_> = state
+                .mounts
+                .drain(..)
+                .filter_map(|m| m.upgrade())
+                .map(|m| scope.spawn(move || Box::new(Tracked(m)).release()))
+                .collect();
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+        if let Some(exit) = state.exit.take() {
+            let _ = exit.send(());
+        }
     }
 }
 
@@ -106,6 +189,8 @@ pub enum Message {
     /// The window's X: hides the window to the notification area (or, without a
     /// working tray, asks to quit). It never releases anything by itself.
     CloseRequest,
+    /// Windows has committed to ending the session, including Restart Manager shutdown.
+    EndSession,
     /// "Sí" in the unmount confirmation for the disk being asked about.
     ConsentYes,
     /// The native dialog's answer: (ticket, disk asked about, yes). Only the dialog in
@@ -237,6 +322,7 @@ pub struct Notice {
 pub struct App {
     pub store: Store,
     mount: MountFn,
+    pub(crate) session: Session,
     pub slots: Vec<Slot>,
     pub pending: Option<Pending>,
     pub prompt: Option<Prompt>,
@@ -280,6 +366,7 @@ impl App {
         Self {
             store,
             mount,
+            session: Session::default(),
             slots,
             pending: None,
             prompt: None,
@@ -579,6 +666,9 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        if self.session.ending() && !matches!(message, Message::EndSession) {
+            return Task::none();
+        }
         let errors = self.notice_seq;
         let hiding = matches!(message, Message::CloseRequest);
         let task = self.step(message);
@@ -671,6 +761,16 @@ impl App {
             Message::Reconnected(i, teardown) => return self.reconnected(i, teardown),
             Message::Orphan(teardown) => self.orphan(teardown),
             Message::CloseRequest => return self.close_window(),
+            Message::EndSession => {
+                // The native handler already waited for every release. No warning, prompt
+                // or stale native reply may keep the process alive or show the panel.
+                self.closing = true;
+                self.prompt = None;
+                self.native = None;
+                self.pending = None;
+                self.slots.fill_with(|| Slot::Idle);
+                return iced::exit();
+            }
             Message::ConsentYes => return self.consent_yes(),
             Message::Confirmed(ticket, disk, yes) => return self.confirmed(ticket, disk, yes),
             Message::Tray(action) => return self.tray_action(action),
@@ -1193,6 +1293,7 @@ impl App {
         let preferred = (self.store.profiles().get(index)).map_or(profile.letter, |p| p.letter);
         let task = Task::perform(
             mount_off_ui(
+                self.session.clone(),
                 self.mount,
                 profile.clone(),
                 password.clone(),
@@ -1569,6 +1670,7 @@ async fn pick_key(lang: Language) -> Option<PathBuf> {
 
 /// Runs the blocking `MountFn` on its own thread, outside any async runtime.
 pub async fn mount_off_ui(
+    session: Session,
     mount: MountFn,
     profile: Profile,
     password: Option<Zeroizing<String>>,
@@ -1577,7 +1679,7 @@ pub async fn mount_off_ui(
 ) -> Outcome {
     let (tx, rx) = oneshot::channel();
     thread::spawn(move || {
-        let _ = tx.send(mount(profile, password, fingerprint));
+        let _ = tx.send(session.mount(|| mount(profile, password, fingerprint)));
     });
     match rx.await {
         Ok(Ok(guard)) => Outcome::Mounted(Guard::new(guard)),

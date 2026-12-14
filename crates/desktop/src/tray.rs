@@ -10,6 +10,8 @@
 #[path = "icon.rs"]
 mod icon;
 
+use crate::app::Session;
+use iced::{Task, window};
 use std::cell::{Cell, RefCell};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,16 +24,17 @@ use netdisk::locale::Language;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
+    DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, EndMenu, GetCursorPos, GetMessageW, MF_DISABLED,
     MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, UnregisterClassW, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP,
-    WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+    TrackPopupMenu, TranslateMessage, UnregisterClassW, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_ENDSESSION, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WNDCLASSW,
 };
 
 /// Window class of the hidden tray window.
@@ -77,7 +80,10 @@ pub(crate) struct Tray {
 
 impl Tray {
     /// Creates the icon. Fails (with text in `lang`) if the window or icon cannot be created.
-    pub(crate) fn start(lang: Language) -> Result<(Self, UnboundedReceiver<Action>), String> {
+    pub(crate) fn start(
+        lang: Language,
+        session: Session,
+    ) -> Result<(Self, UnboundedReceiver<Action>), String> {
         let (tx, rx) = unbounded();
         let snapshot = Arc::new(Mutex::new(Snapshot {
             language: lang,
@@ -85,6 +91,7 @@ impl Tray {
         }));
         let stopping = Arc::new(AtomicBool::new(false));
         let ctx = Ctx {
+            session,
             tx,
             snapshot: snapshot.clone(),
             stopping: stopping.clone(),
@@ -286,6 +293,7 @@ pub(crate) fn window_icon() -> Option<iced::window::Icon> {
 
 #[derive(Clone)]
 struct Ctx {
+    session: Session,
     tx: UnboundedSender<Action>,
     snapshot: Arc<Mutex<Snapshot>>,
     stopping: Arc<AtomicBool>,
@@ -296,6 +304,95 @@ struct Ctx {
 thread_local! {
     static CTX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
     static MENU_OPEN: Cell<bool> = const { Cell::new(false) };
+    static PANEL_SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
+}
+
+/// winit doesn't expose session messages. When the panel is hidden its zero-sized
+/// event target can be the only WS_VISIBLE top-level window Restart Manager sees.
+/// Watch both on their owner thread, independently of the notification icon.
+pub(crate) fn watch_panel(session: Session) -> Task<()> {
+    window::get_oldest().and_then(move |id| {
+        let session = session.clone();
+        window::run_with_handle(id, move |handle| {
+            if let window::raw_window_handle::RawWindowHandle::Win32(win) = handle.as_raw() {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    EnumThreadWindows, GetWindowThreadProcessId,
+                };
+                PANEL_SESSION.with(|s| s.replace(Some(session)));
+                // SAFETY: iced supplies the live HWND on its owner thread. Enumeration is
+                // synchronous and limited to that thread; no borrowed pointers escape.
+                unsafe {
+                    let hwnd = win.hwnd.get() as HWND;
+                    let thread = GetWindowThreadProcessId(hwnd, null_mut());
+                    EnumThreadWindows(thread, Some(watch_window), hwnd as LPARAM);
+                }
+            }
+        })
+    })
+}
+
+unsafe extern "system" fn watch_window(hwnd: HWND, panel: LPARAM) -> i32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    let mut name = [0; 64];
+    // SAFETY: live windows on this thread; GetClassNameW writes at most name.len() units.
+    unsafe {
+        let len = GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32);
+        if hwnd as LPARAM == panel
+            || name[..len as usize]
+                .iter()
+                .copied()
+                .eq("Winit Thread Event Target".encode_utf16())
+        {
+            SetWindowSubclass(hwnd, Some(panel_proc), 1, panel as usize);
+        }
+    }
+    1
+}
+
+unsafe extern "system" fn panel_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    panel: usize,
+) -> LRESULT {
+    if matches!(msg, WM_QUERYENDSESSION | WM_ENDSESSION | WM_CLOSE) {
+        let result = std::panic::catch_unwind(|| {
+            let session = PANEL_SESSION.with(|s| s.borrow().clone())?;
+            // RM can follow up with WM_CLOSE. Do not let DefWindowProc destroy the
+            // event target before it has delivered iced::exit().
+            if msg == WM_CLOSE && hwnd as usize != panel && session.ending() {
+                return Some(0);
+            }
+            session_message(&session, msg, wparam, lparam)
+        });
+        if let Ok(Some(value)) = result {
+            return value;
+        }
+    } else if msg == WM_NCDESTROY {
+        // SAFETY: this is the subclass and window being destroyed on this thread.
+        unsafe { RemoveWindowSubclass(hwnd, Some(panel_proc), id) };
+        if hwnd as usize == panel {
+            PANEL_SESSION.with(|s| s.take());
+        }
+    }
+    // SAFETY: forward all other messages (especially WM_CLOSE) unchanged to winit.
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+fn session_message(session: &Session, msg: u32, wparam: WPARAM, _flags: LPARAM) -> Option<LRESULT> {
+    match msg {
+        WM_QUERYENDSESSION => Some(1), // agree, but another app can still veto
+        WM_ENDSESSION => {
+            // Same policy for ENDSESSION_CLOSEAPP, logoff and shutdown. FALSE cancels.
+            if wparam != 0 {
+                session.end();
+            }
+            Some(0)
+        }
+        _ => None,
+    }
 }
 
 fn ctx() -> Option<Ctx> {
@@ -485,6 +582,9 @@ unsafe extern "system" fn wnd_proc(
 
 fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if let Some(ctx) = ctx() {
+        if let Some(result) = session_message(&ctx.session, msg, wparam, lparam) {
+            return result;
+        }
         match msg {
             CALLBACK_MESSAGE => {
                 match lparam as u32 {
@@ -608,6 +708,27 @@ fn popup(hwnd: HWND, entries: &[Entry]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_messages_only_end_a_confirmed_shutdown() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::ENDSESSION_CLOSEAPP;
+
+        let session = crate::app::Session::default();
+        for flags in [0, ENDSESSION_CLOSEAPP as LPARAM] {
+            assert_eq!(
+                session_message(&session, WM_QUERYENDSESSION, 0, flags),
+                Some(1)
+            );
+            assert_eq!(session_message(&session, WM_ENDSESSION, 0, flags), Some(0));
+            assert_eq!(session_message(&session, WM_CLOSE, 0, flags), None);
+        }
+        assert!(!session.ending());
+        for flags in [0, ENDSESSION_CLOSEAPP as LPARAM] {
+            let session = crate::app::Session::default();
+            assert_eq!(session_message(&session, WM_ENDSESSION, 1, flags), Some(0));
+            assert!(session.ending());
+        }
+    }
 
     fn snap() -> Snapshot {
         Snapshot {

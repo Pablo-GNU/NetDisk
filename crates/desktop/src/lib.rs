@@ -1,6 +1,6 @@
 //! Desktop panel and profile editor (iced). `run` blocks until NetDisk exits. The window's X
-//! hides it in the notification area; only an explicit Quit (after asking about every mounted
-//! disk) releases the mounts and exits, staying open if one ends with a warning.
+//! hides it in the notification area. Quit asks about each mount and stays open for warnings;
+//! a Windows session end releases every mount and exits without prompting.
 
 mod app;
 mod ellipsis;
@@ -50,7 +50,11 @@ pub fn run(store: Store, mount: MountFn, background: bool) -> iced::Result {
         .with_language(language);
     // Know whether the tray works before deciding the window's initial visibility.
     let lang = app.lang;
-    let (mut app, actions) = app.with_tray(tray::Tray::start(lang));
+    let end = app.session.listen();
+    let panel = tray::watch_panel(app.session.clone());
+    let tray = tray::Tray::start(lang, app.session.clone());
+    let (mut app, actions) = app.with_tray(tray);
+    let actions = iced::Task::batch([actions, end, panel.discard()]);
 
     iced::application("NetDisk", App::update, App::view)
         .subscription(App::subscription)
