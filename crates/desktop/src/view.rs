@@ -1,4 +1,4 @@
-//! Layout of design/netdisk-ssh/03-panel.html: header, disk list and side editor.
+//! Desktop adaptation of design/netdisk-ssh/03-panel.html: header, disk list and modal editor.
 
 use crate::app::*;
 use crate::ellipsis::ellipsis;
@@ -23,18 +23,15 @@ pub(crate) mod licenses;
 
 type Ui<'a> = Element<'a, Message>;
 
-/// Width of the editor column; the disk list takes the rest.
-pub(crate) const EDITOR_WIDTH: f32 = 620.0;
-
-/// Id of the editor's container: the tests measure everything inside it.
+/// Identifies the modal card, not its full-window backdrop, for layout measurements.
 pub(crate) fn editor_id() -> container::Id {
-    container::Id::new("editor")
+    container::Id::new("editor-modal-card")
 }
 
 /// Smallest window the panel allows: the largest editor (see `layout_tests`) fits whole.
-pub(crate) const MIN_SIZE: Size = Size::new(1140.0, 680.0);
+pub(crate) const MIN_SIZE: Size = Size::new(720.0, 620.0);
 /// Size of a new window.
-pub(crate) const DEFAULT_SIZE: Size = Size::new(1220.0, 700.0);
+pub(crate) const DEFAULT_SIZE: Size = Size::new(780.0, 680.0);
 
 const BOLD: Font = Font {
     weight: Weight::Bold,
@@ -192,12 +189,14 @@ fn icon_button_sized<'a>(
 impl App {
     pub fn view(&self) -> Ui<'_> {
         let mut page = stack![column![self.header(), self.main()]];
-        // One overlay at a time. The licenses window is only a reading layer: a prompt takes
-        // its place, and the licenses (still open in the state) reappear once it is answered.
+        // Only the top modal gets input (including Tab and Enter). A prompt takes precedence
+        // over licenses, then the editor. Dismissing it restores the previous view and draft.
         if let Some(prompt) = &self.prompt {
             page = page.push(opaque(self.modal(prompt)));
         } else if self.licenses {
             page = page.push(opaque(self.licenses_modal()));
+        } else if let Panel::Edit { index, form, error } = &self.panel {
+            page = page.push(opaque(self.editor_modal(*index, form, error.as_deref())));
         }
         page.into()
     }
@@ -255,7 +254,6 @@ impl App {
                 ]
                 .spacing(1),
                 Space::with_width(Fill),
-                spaced(p, l.pick("Language", "Idioma")),
                 container(
                     row![
                         language("English", Language::English),
@@ -265,7 +263,6 @@ impl App {
                 )
                 .padding(3)
                 .style(style::inset(p)),
-                spaced(p, l.pick("Theme", "Tema")),
                 container(
                     row![
                         switch(l.pick("Light", "Claro"), Mode::Light),
@@ -296,8 +293,7 @@ impl App {
     fn main(&self) -> Ui<'_> {
         let p = self.mode.palette();
         let l = self.lang;
-        // The message about the last operation. It sits in the disk column, never above the
-        // editor, so however long it is it cannot take height from the form.
+        // Notices belong to the list, so even a long one cannot shrink the modal.
         let notice = self.notice.as_ref().map(|n| {
             container(
                 row![
@@ -316,7 +312,8 @@ impl App {
             .style(style::notice(p, n.error))
         });
         if self.store.profiles().is_empty() {
-            // Nothing configured: one large call to action, or the first editor.
+            // Hide the single create action while its modal is open.
+            let mut empty = Column::new().spacing(16).push_maybe(notice);
             if self.first_run() {
                 let tip = l.pick(
                     "Create your first disk: mount a folder from an SSH server as a Windows drive",
@@ -330,29 +327,11 @@ impl App {
                     tip,
                     Some(Message::Create),
                 );
-                return frame(
-                    Column::new()
-                        .spacing(16)
-                        .push_maybe(notice)
-                        .push(container(create).center(Fill))
-                        .into(),
-                );
+                empty = empty.push(container(create).center(Fill));
             }
-            // The editor is centred; a notice takes the free column beside it.
-            let left: Ui<'_> = match notice {
-                Some(n) => n.into(),
-                None => Space::with_width(Fill).into(),
-            };
-            let right = self.notice.is_none().then(|| Space::with_width(Fill));
-            return frame(
-                row![left, self.editor()]
-                    .push_maybe(right)
-                    .spacing(22)
-                    .height(Fill)
-                    .into(),
-            );
+            return frame(empty.into());
         }
-        // The header and the editor stay put: only the list of disks scrolls.
+        // The header and status stay put: only the list of disks scrolls.
         let entries = (0..self.slots.len()).map(|i| self.entry(i, &self.store.profiles()[i]));
         let list = Column::new()
             .spacing(12)
@@ -382,7 +361,6 @@ impl App {
             )
             .width(Fill)
             .height(Fill);
-        let body = row![list, self.editor()].spacing(22).height(Fill);
         let mounted = self
             .slots
             .iter()
@@ -416,7 +394,7 @@ impl App {
         ]
         .spacing(8)
         .align_y(Vertical::Center);
-        frame(column![body, status].spacing(6).height(Fill).into())
+        frame(column![list, status].spacing(6).height(Fill).into())
     }
 
     /// Nothing configured and no editor open: the screen is one create button.
@@ -653,27 +631,14 @@ impl App {
         .into()
     }
 
-    fn editor(&self) -> container::Container<'_, Message> {
+    fn editor_modal<'a>(
+        &'a self,
+        index: Option<usize>,
+        form: &'a Form,
+        error: Option<&'a str>,
+    ) -> Ui<'a> {
         let p = self.mode.palette();
         let l = self.lang;
-        let Panel::Edit { index, form, error } = &self.panel else {
-            let hint = if self.store.profiles().is_empty() {
-                l.pick(
-                    "When you create a disk you can configure it here.",
-                    "Cuando crees un disco podrás configurarlo aquí.",
-                )
-            } else {
-                l.pick(
-                    "Select Edit on a disk or create a new one.",
-                    "Selecciona Editar en un disco o crea uno nuevo.",
-                )
-            };
-            return container(faint(p, hint, 14))
-                .id(editor_id())
-                .padding(28)
-                .width(EDITOR_WIDTH)
-                .style(style::surface(p));
-        };
         let fresh = index.is_none();
         let submit_label = if fresh {
             l.pick("Create disk", "Crear disco")
@@ -708,7 +673,7 @@ impl App {
                     .style(style::notice(p, false)),
             );
         }
-        let letters: Vec<Letter> = (self.letter_choices(*index).into_iter())
+        let letters: Vec<Letter> = (self.letter_choices(index).into_iter())
             .map(Letter)
             .collect();
         f = f
@@ -803,11 +768,17 @@ impl App {
             ]
             .spacing(10),
         );
-        container(f)
-            .id(editor_id())
-            .padding([10, 14])
-            .width(EDITOR_WIDTH)
-            .style(style::surface(p))
+        container(
+            container(f)
+                .id(editor_id())
+                .padding([10, 14])
+                .max_width(620)
+                .style(style::surface(p)),
+        )
+        .center(Fill)
+        .padding(16)
+        .style(style::backdrop(p))
+        .into()
     }
 
     fn licenses_modal(&self) -> Ui<'_> {

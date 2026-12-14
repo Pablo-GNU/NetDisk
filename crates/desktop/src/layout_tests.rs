@@ -4,7 +4,7 @@
 
 use crate::app::*;
 use crate::ellipsis::{fit, one_line};
-use crate::form::Method;
+use crate::form::{Field, LETTERS, Method};
 use crate::view::{DEFAULT_SIZE, MIN_SIZE, editor_id};
 use iced::advanced::layout::{Layout, Limits};
 use iced::advanced::text::{self, Paragraph};
@@ -228,33 +228,36 @@ fn a_long_connection_label_keeps_every_card_one_line_and_the_data_intact() {
 
 #[test]
 fn only_the_disk_list_scrolls() {
-    let many: Vec<String> = (0..24)
-        .map(|i| {
-            disk(
-                &format!("Disk {i}"),
-                "ZYXWVUTSRQPONMLKJIHGFEDB".chars().nth(i % 24).unwrap(),
-                "/d",
-                r#""Ask""#,
-            )
-        })
+    let many: Vec<String> = LETTERS
+        .chars()
+        .skip(1) // Leave one letter available for Create.
+        .map(|letter| disk(&format!("Disk {letter}"), letter, "/d", r#""Ask""#))
         .collect();
     let (mut a, _d) = app(&many);
     let seen = look(&a, MIN_SIZE);
     assert_eq!(seen.scrollables.len(), 1, "the list, and nothing else");
     let (bounds, content) = seen.scrollables[0];
-    let editor = seen.editor.expect("the editor is open on the first disk");
+    assert!(
+        seen.editor.is_none(),
+        "start on the list, without an editor"
+    );
     assert!(
         content.height > bounds.height,
-        "24 disks do overflow the list"
+        "the disks overflow the list"
     );
-    assert!(
-        bounds.x + bounds.width <= editor.x,
-        "the list is beside the editor"
-    );
-    assert!(
-        editor_fits(&a, MIN_SIZE),
-        "and the form still shows everything"
-    );
+    assert!(bounds.width >= MIN_SIZE.width - 48.0, "full-width list");
+    for message in [Message::Edit(0), Message::Create] {
+        let _ = a.update(message);
+        let seen = look(&a, MIN_SIZE);
+        assert_eq!(seen.scrollables, [(bounds, content)], "list stays put");
+        let editor = seen.editor.expect("form over the list");
+        assert!(editor.intersects(&bounds));
+        assert!((editor.center_x() - MIN_SIZE.width / 2.0).abs() <= 0.5);
+        assert!((editor.center_y() - MIN_SIZE.height / 2.0).abs() <= 0.5);
+        assert!(editor_fits(&a, MIN_SIZE));
+        let _ = a.update(Message::Close);
+        assert!(look(&a, MIN_SIZE).editor.is_none(), "no placeholder");
+    }
 
     // The licenses window is the other place to read at length, and stays scrollable.
     let _ = a.update(Message::Licenses);
@@ -268,6 +271,22 @@ fn only_the_disk_list_scrolls() {
     assert!(seen.scrollables.is_empty() && seen.editor.is_some());
 }
 
+#[test]
+fn a_prompt_or_licenses_takes_priority_without_losing_the_draft() {
+    let (mut a, _d) = app(&[disk("Disk", 'D', "/srv", r#""Ask""#)]);
+    let _ = a.update(Message::Edit(0));
+    let _ = a.update(Message::Text(Field::Name, "Draft".into()));
+    for message in [Message::Toggle(0), Message::Licenses] {
+        let _ = a.update(message);
+        assert!(look(&a, MIN_SIZE).editor.is_none(), "only the top modal");
+        let _ = a.update(Message::Escape);
+        assert!(look(&a, MIN_SIZE).editor.is_some());
+        assert!(matches!(&a.panel, Panel::Edit { form, .. } if form.name == "Draft"));
+    }
+    let _ = a.update(Message::Close);
+    assert_eq!(a.store.profiles()[0].name, "Disk");
+}
+
 // ---- the largest form ----
 
 /// Every editor state worth comparing, named for the report.
@@ -276,6 +295,9 @@ fn variants(lang: Language) -> Vec<(&'static str, App, Dir)> {
     let mut add = |name: &'static str, profiles: Vec<String>, setup: &dyn Fn(&mut App)| {
         let (mut a, d) = app(&profiles);
         words(&mut a, lang);
+        if !profiles.is_empty() {
+            let _ = a.update(Message::Edit(0));
+        }
         setup(&mut a);
         out.push((name, a, d));
     };
@@ -352,6 +374,7 @@ fn variants(lang: Language) -> Vec<(&'static str, App, Dir)> {
         let _ = a.update(Message::Toggle(0));
         let _ = a.update(Message::ConflictAuto);
         if a.prompt.is_some() {
+            let _ = a.update(Message::PromptInput(Secret::new("synthetic")));
             let _ = a.update(Message::PromptSubmit);
         }
         let _ = a.update(Message::Finished(
@@ -372,6 +395,14 @@ fn variants(lang: Language) -> Vec<(&'static str, App, Dir)> {
         &|a| {
             moved(a);
             blame(a, longest);
+        },
+    );
+    add(
+        "edit, ask, mounted + D occupied + long IO error",
+        vec![ask()],
+        &|a| {
+            moved(a);
+            blame(a, io);
         },
     );
     add(
@@ -465,6 +496,7 @@ fn a_long_notice_cannot_take_height_from_the_editor() {
     for lang in LANGS {
         let (mut a, _d) = app(&[json.clone()]);
         words(&mut a, lang);
+        let _ = a.update(Message::Edit(0));
         a.notice = Some(Notice {
             text: long.clone(),
             error: false,
@@ -494,6 +526,11 @@ fn header_and_status_fit_the_minimum_width_in_both_languages() {
         let (mut a, _d) = app(&[json.clone()]);
         words(&mut a, lang);
         let seen = look(&a, MIN_SIZE);
+        let wide = look(&a, Size::new(1200.0, MIN_SIZE.height));
+        assert_eq!(
+            seen.scrollables[0].0.height, wide.scrollables[0].0.height,
+            "{lang:?}: header and status must not wrap"
+        );
         assert!(
             seen.right <= MIN_SIZE.width + 0.5,
             "{lang:?}: {} wide",

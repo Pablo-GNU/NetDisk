@@ -277,7 +277,7 @@ pub struct App {
 impl App {
     pub fn new(store: Store, mount: MountFn) -> Self {
         let slots = store.profiles().iter().map(|_| Slot::Idle).collect();
-        let mut app = Self {
+        Self {
             store,
             mount,
             slots,
@@ -303,11 +303,7 @@ impl App {
             lang: Language::default(),
             language_file: language::Preference::unavailable(),
             publish_language: locale::set_current,
-        };
-        if !app.slots.is_empty() {
-            app.open(0);
         }
-        app
     }
 
     /// Starts with the remembered theme. Only reads: nothing is written until the user switches.
@@ -533,6 +529,11 @@ impl App {
         };
     }
 
+    fn close_editor(&mut self) {
+        self.panel = Panel::Empty;
+        self.selected = None;
+    }
+
     fn info(&mut self, text: impl Into<String>) {
         self.notice = Some(Notice {
             text: text.into(),
@@ -626,10 +627,7 @@ impl App {
             Message::LicensesClose => self.licenses = false,
             // A prompt answers Escape first; then the licenses window; then the editor.
             Message::Escape if self.prompt.is_none() && self.licenses => self.licenses = false,
-            Message::Close | Message::Escape if self.prompt.is_none() => {
-                self.panel = Panel::Empty;
-                self.selected = None;
-            }
+            Message::Close | Message::Escape if self.prompt.is_none() => self.close_editor(),
             Message::Close | Message::Escape | Message::PromptCancel => self.cancel_prompt(),
             Message::Text(field, value) => self.edit(|f| match field {
                 Field::Name => f.name = value,
@@ -754,7 +752,7 @@ impl App {
                 while self.slots.len() < self.store.profiles().len() {
                     self.slots.push(Slot::Idle);
                 }
-                self.open(i);
+                self.close_editor();
                 let name = self.store.profiles()[i].name.clone();
                 if self.has_pending_changes(i) {
                     self.info(say!(

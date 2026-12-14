@@ -215,9 +215,10 @@ fn empty_store_starts_empty_and_creates() {
     fill(&mut a, "Proyectos", 'P');
     let _ = a.update(Message::Submit);
     assert_eq!(a.store.profiles().len(), 1);
-    assert_eq!((a.slots.len(), a.selected), (1, Some(0)));
+    assert_eq!((a.slots.len(), a.selected), (1, None));
     assert!(matches!(a.slots[0], Slot::Idle));
-    assert!(matches!(a.panel, Panel::Edit { index: Some(0), .. }));
+    assert!(matches!(a.panel, Panel::Empty));
+    assert_eq!(layers(&a), 1);
     assert!(a.notice.as_ref().is_some_and(|n| !n.error));
 }
 
@@ -1935,6 +1936,7 @@ fn an_externally_taken_preferred_letter_stays_until_the_user_changes_it() {
     assert_eq!((saved.letter, saved.host.as_str()), ('D', "otro.local"));
     assert!(a.notice.as_ref().is_some_and(|n| !n.error));
     // Changing it is explicit, and the new letter is checked again when saving.
+    let _ = a.update(Message::Edit(0));
     let _ = a.update(Message::Letter('Z'));
     assert_eq!(a.unavailable_preferred(), None);
     a.drives = d_z_used;
@@ -1955,8 +1957,9 @@ fn a_disks_own_mount_is_not_an_external_collision() {
     assert_eq!(a.unavailable_preferred(), None);
     let _ = a.update(Message::Text(Field::Host, "otro.local".into()));
     let _ = a.update(Message::Submit);
-    assert!(matches!(&a.panel, Panel::Edit { error: None, .. }));
+    assert!(matches!(a.panel, Panel::Empty) && a.selected.is_none());
     assert_eq!(a.store.profiles()[0].letter, 'P');
+    assert_eq!(a.store.profiles()[0].host, "otro.local");
 }
 
 #[test]
@@ -2479,6 +2482,7 @@ fn licenses_window_opens_and_closes_with_button_and_escape() {
 #[test]
 fn licenses_escape_leaves_the_editor_and_the_notice_alone() {
     let (mut a, _d) = app(&[ask("A", 'E')]);
+    let _ = a.update(Message::Edit(0));
     a.notice = Some(Notice {
         text: "kept".into(),
         error: true,
@@ -2540,7 +2544,7 @@ fn first_run_shows_one_create_call_to_action() {
     let _ = a.view();
     let _ = a.update(Message::Create);
     assert!(!a.first_run() && matches!(a.panel, Panel::Edit { index: None, .. }));
-    let _ = a.view(); // the first editor is usable
+    assert_eq!(layers(&a), 2, "the first editor is a modal");
     let _ = a.update(Message::Close); // cancel returns to the empty state
     assert!(a.first_run() && a.store.profiles().is_empty());
     fill(&mut a, "Primero", 'E');
