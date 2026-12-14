@@ -4,7 +4,7 @@ Mounts SSH/SFTP folders as Windows drive letters, with a desktop panel to list, 
 
 ## Install on Windows
 
-Download `NetDisk-Setup-1.0.0.exe` and its `.sha256` file from **GitHub Releases**. Compare the checksum with `Get-FileHash .\NetDisk-Setup-1.0.0.exe -Algorithm SHA256`. The installer is **unsigned**: SmartScreen or UAC may show an unknown publisher. If you trust the download and the checksum matches, choose **More info → Run anyway** when available and approve the administrator prompt.
+Download `NetDisk-Setup-1.1.0.exe` and its `.sha256` file from **GitHub Releases**. Compare the checksum with `Get-FileHash .\NetDisk-Setup-1.1.0.exe -Algorithm SHA256`. The installer is **unsigned**: SmartScreen or UAC may show an unknown publisher. If you trust the download and the checksum matches, choose **More info → Run anyway** when available and approve the administrator prompt.
 
 Setup installs NetDisk in Program Files and adds a Start menu shortcut. Opening that shortcut or double-clicking `netdisk.exe` shows the panel.
 
@@ -29,14 +29,14 @@ If `CARGO_TARGET_DIR` is set, the executable is in its `release` folder instead.
 
 ## Publish a release
 
-Every push and pull request builds and tests on Windows x64 (stable MSVC). Only a `v*` tag push publishes a GitHub Release, after CI passes. Set `workspace.package.version` in `Cargo.toml`, update the workspace entries in `Cargo.lock` and commit the changes first. For version 1.0.0:
+Every push and pull request builds and tests on Windows x64 (stable MSVC). Only a `v*` tag push publishes a GitHub Release, after CI passes. Set `workspace.package.version` in `Cargo.toml`, update the workspace entries in `Cargo.lock` and commit the changes first. For version 1.1.0:
 
 ```powershell
-git tag v1.0.0
-git push origin v1.0.0
+git tag v1.1.0
+git push origin v1.1.0
 ```
 
-The release job rejects tags that do not exactly match `v` plus the Cargo version. It builds with `cargo build --release --locked`, verifies the bundled WinFsp MSI against its pinned SHA-256, compiles the unsigned installer with Inno Setup 6 and publishes `NetDisk-Setup-1.0.0.exe` and `NetDisk-Setup-1.0.0.exe.sha256`.
+The release job rejects tags that do not exactly match `v` plus the Cargo version. It builds with `cargo build --release --locked`, verifies the bundled WinFsp MSI against its pinned SHA-256, compiles the unsigned installer with Inno Setup 6 and publishes `NetDisk-Setup-1.1.0.exe` and `NetDisk-Setup-1.1.0.exe.sha256`.
 
 ## Details
 
