@@ -381,6 +381,32 @@ unsafe extern "system" fn panel_proc(
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
+/// WM_ENDSESSION cannot return early, but a release can synchronously message this
+/// thread (e.g. a drive-change broadcast). Service sent messages only: leave posted
+/// input, timers and iced events for the owning loop, not a nested application loop.
+pub(crate) fn wait_for_shutdown(worker: JoinHandle<()>) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_NOREMOVE, PM_QS_SENDMESSAGE,
+        PeekMessageW, QS_SENDMESSAGE,
+    };
+
+    let handle = worker.as_raw_handle();
+    // SAFETY: the owned JoinHandle keeps the sole wait handle valid. PeekMessageW
+    // dispatches nonqueued sends itself, without removing anything from the queue.
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        while MsgWaitForMultipleObjectsEx(1, &handle, u32::MAX, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE)
+            == WAIT_OBJECT_0 + 1
+        {
+            PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+        }
+    }
+    // Even a failed OS wait must not acknowledge shutdown before release completes.
+    let _ = worker.join();
+}
+
 fn session_message(session: &Session, msg: u32, wparam: WPARAM, _flags: LPARAM) -> Option<LRESULT> {
     match msg {
         WM_QUERYENDSESSION => Some(1), // agree, but another app can still veto

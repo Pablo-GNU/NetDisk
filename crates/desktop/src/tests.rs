@@ -1324,6 +1324,133 @@ fn session_end_releases_all_before_returning_and_exits_even_with_a_warning() {
 }
 
 #[test]
+fn session_end_waits_for_an_in_flight_mount_without_blocking_updates_or_mounting_again() {
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::time::{Duration, Instant};
+
+    const LIMIT: Duration = Duration::from_secs(5);
+    static GATE: Mutex<Option<(Sender<()>, Receiver<()>)>> = Mutex::new(None);
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    static RELEASES: AtomicUsize = AtomicUsize::new(0);
+    struct Disk;
+    impl Mount for Disk {
+        fn release(self: Box<Self>) -> Teardown {
+            RELEASES.fetch_add(1, Ordering::SeqCst);
+            Teardown::Released
+        }
+    }
+    fn slow_mount(
+        _: Profile,
+        _: Option<Zeroizing<String>>,
+        _: Option<String>,
+    ) -> Result<Box<dyn Mount>, MountError> {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        let (entered, resume) = GATE.lock().unwrap().take().unwrap();
+        entered.send(()).unwrap();
+        resume
+            .recv_timeout(LIMIT)
+            .expect("the UI must not wait on the mount it is about to resume");
+        Ok(Box::new(Disk))
+    }
+
+    let (mut a, _d) = app(&[saved("A", 'P')]);
+    let (entered, started) = mpsc::channel();
+    let (resume, gate) = mpsc::channel();
+    *GATE.lock().unwrap() = Some((entered, gate));
+    let attempt = || {
+        mount_off_ui(
+            a.session.clone(),
+            slow_mount,
+            a.store.profiles()[0].clone(),
+            None,
+            None,
+            Language::English,
+        )
+    };
+    let first = attempt();
+    let late = attempt();
+    let mounting = thread::spawn(move || block_on(first));
+    started.recv_timeout(LIMIT).unwrap();
+    let session = a.session.clone();
+    let ending = thread::spawn(move || session.end());
+    let deadline = Instant::now() + LIMIT;
+    while !a.session.ending() {
+        assert!(Instant::now() < deadline, "shutdown did not start");
+        thread::yield_now();
+    }
+    a.tray_ready = true;
+    let ignored = a.update(Message::CloseRequest);
+    assert!(iced_runtime::task::into_stream(ignored).is_none());
+    assert!(!a.hidden && !ending.is_finished());
+    assert_eq!(RELEASES.load(Ordering::SeqCst), 0);
+    resume.send(()).unwrap();
+    let mounted = mounting.join().unwrap();
+    assert!(matches!(mounted, Outcome::Mounted(_)));
+    ending.join().unwrap();
+    assert_eq!(RELEASES.load(Ordering::SeqCst), 1);
+    a.session.end();
+    assert!(matches!(block_on(late), Outcome::Failed(_)));
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(RELEASES.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn session_end_services_synchronous_window_messages_sent_during_release() {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, HWND_MESSAGE, SMTO_BLOCK, SendMessageTimeoutW, WM_NULL,
+    };
+
+    static ANSWERED: AtomicBool = AtomicBool::new(false);
+    struct Disk(isize);
+    impl Mount for Disk {
+        fn release(self: Box<Self>) -> Teardown {
+            // A cross-thread SendMessage must complete before we can finish releasing.
+            // Bound it so a regression fails the test instead of wedging the suite.
+            let answer = unsafe {
+                SendMessageTimeoutW(self.0 as _, WM_NULL, 0, 0, SMTO_BLOCK, 2000, null_mut())
+            };
+            ANSWERED.store(answer != 0, Ordering::SeqCst);
+            Teardown::Released
+        }
+    }
+
+    // SAFETY: private message-only window on this test thread, destroyed after release.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            windows_sys::w!("STATIC"),
+            null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            null_mut(),
+            null_mut(),
+            null(),
+        )
+    };
+    assert!(!hwnd.is_null());
+    let session = Session::default();
+    let mut profile = stored(&saved("A", 'P'));
+    profile.name = (hwnd as isize).to_string();
+    let mounted = block_on(mount_off_ui(
+        session.clone(),
+        |p, _, _| Ok(Box::new(Disk(p.name.parse().unwrap()))),
+        profile,
+        None,
+        None,
+        Language::English,
+    ));
+    assert!(matches!(mounted, Outcome::Mounted(_)));
+    session.end();
+    unsafe { DestroyWindow(hwnd) };
+    assert!(ANSWERED.load(Ordering::SeqCst), "SendMessage timed out");
+}
+
+#[test]
 fn session_end_without_mounts_exits_even_without_a_tray() {
     let (mut a, _d) = app(&[]);
     let effects = task_actions(a.update(Message::EndSession));

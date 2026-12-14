@@ -13,6 +13,7 @@ use netdisk::profile::{Auth, Profile, Store};
 use netdisk::remote::{Mount, MountError, MountFn, Teardown};
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use zeroize::Zeroizing;
@@ -45,12 +46,14 @@ impl fmt::Debug for Secret {
 /// another thread is still releasing a drive, including a normal unmount in flight.
 /// Keep weak references so the UI remains the sole owner during ordinary operation.
 #[derive(Clone, Default)]
-pub(crate) struct Session(Arc<Mutex<SessionState>>);
+pub(crate) struct Session {
+    ending: Arc<AtomicBool>,
+    state: Arc<Mutex<SessionState>>,
+}
 
 #[derive(Default)]
 struct SessionState {
     mounts: Vec<Weak<Mutex<Option<Box<dyn Mount>>>>>,
-    ending: bool,
     exit: Option<oneshot::Sender<()>>,
 }
 
@@ -77,11 +80,15 @@ impl Session {
         &self,
         make: impl FnOnce() -> Result<Box<dyn Mount>, MountError>,
     ) -> Result<Box<dyn Mount>, MountError> {
+        if self.ending() {
+            return Err(MountError::Failed(String::new()));
+        }
         let tracked = Tracked(Arc::default());
         let mut guard = tracked.0.lock().unwrap();
         {
-            let mut state = self.0.lock().unwrap();
-            if state.ending {
+            // Recheck under the registration lock: shutdown may have begun in between.
+            let mut state = self.state.lock().unwrap();
+            if self.ending() {
                 return Err(MountError::Failed(String::new()));
             }
             state.mounts.retain(|m| m.strong_count() != 0);
@@ -94,17 +101,27 @@ impl Session {
 
     pub(crate) fn listen(&self) -> Task<Message> {
         let (tx, rx) = oneshot::channel();
-        self.0.lock().unwrap().exit = Some(tx);
+        self.state.lock().unwrap().exit = Some(tx);
         Task::perform(rx, |_| Message::EndSession)
     }
 
     pub(crate) fn ending(&self) -> bool {
-        self.0.lock().unwrap().ending
+        self.ending.load(Ordering::Acquire)
     }
 
     pub(crate) fn end(&self) {
-        let mut state = self.0.lock().unwrap();
-        state.ending = true;
+        // App::update and reentrant window callbacks must never wait for the state lock.
+        self.ending.store(true, Ordering::Release);
+        let session = self.clone();
+        match thread::Builder::new().spawn(move || session.release_all()) {
+            Ok(worker) => crate::tray::wait_for_shutdown(worker),
+            // Even if Windows cannot create a thread, don't abandon the drives.
+            Err(_) => self.release_all(),
+        }
+    }
+
+    fn release_all(&self) {
+        let mut state = self.state.lock().unwrap();
         // As with explicit Quit, release in parallel so flush deadlines don't add up.
         // Keep the session locked until every worker finishes, even on duplicate requests.
         thread::scope(|scope| {
@@ -112,7 +129,18 @@ impl Session {
                 .mounts
                 .drain(..)
                 .filter_map(|m| m.upgrade())
-                .map(|m| scope.spawn(move || Box::new(Tracked(m)).release()))
+                .filter_map(|m| {
+                    let disk = Tracked(m.clone());
+                    match thread::Builder::new()
+                        .spawn_scoped(scope, move || Box::new(disk).release())
+                    {
+                        Ok(worker) => Some(worker),
+                        Err(_) => {
+                            let _ = Box::new(Tracked(m)).release();
+                            None
+                        }
+                    }
+                })
                 .collect();
             for worker in workers {
                 let _ = worker.join();
