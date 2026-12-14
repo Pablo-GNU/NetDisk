@@ -1,0 +1,27 @@
+{
+  "title": "NetDisk · Discos SSH para Windows",
+  "brief": "Crear, editar, montar y desmontar carpetas remotas como unidades de Windows. Cada conexión requiere un usuario SSH. Los datos y las credenciales se simulan en cada propuesta.",
+  "artboards": [
+    {
+      "file": "01-lista.html",
+      "title": "Lista de unidades",
+      "tradeoff": "Compara servidores, usuarios y estado de un vistazo. La edición se abre en una ventana.",
+      "width": 1160,
+      "height": 820
+    },
+    {
+      "file": "02-tarjetas.html",
+      "title": "Unidades en tarjetas",
+      "tradeoff": "La letra y el estado destacan más. Con muchos discos hace falta desplazarse.",
+      "width": 1080,
+      "height": 840
+    },
+    {
+      "file": "03-panel.html",
+      "title": "Editor lateral",
+      "tradeoff": "Permite revisar y ajustar una conexión sin salir de la lista. Reserva más ancho para el formulario.",
+      "width": 1180,
+      "height": 810
+    }
+  ]
+}

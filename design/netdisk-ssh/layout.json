@@ -1,0 +1,17 @@
+{
+  "arrangement": "row",
+  "positions": {
+    "01-lista.html": {
+      "x": 0,
+      "y": 0
+    },
+    "02-tarjetas.html": {
+      "x": 1240,
+      "y": 0
+    },
+    "03-panel.html": {
+      "x": 2400,
+      "y": 0
+    }
+  }
+}

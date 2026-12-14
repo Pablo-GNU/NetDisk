@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NetDisk · Side editor (original prototype)</title>
+<!-- Desktop design note: the full-width disk list replaces this prototype's split view.
+     Create and Edit open a centred modal, dismissed on cancel or successful save.
+     At the 720 × 620 minimum the form fits without scrolling. Prompts take priority
+     over licenses, then the editor; the underlying draft is preserved. -->
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light;--bg:#f4f7fc;--surface:white;--ink:#17243b;--sub:#53637a;--line:#dde4ee;--border:#8796ac;--soft:#e6efff;--action:#175bdd;--on:#fff;--green:#067452;--pale:#e5f7ef;--shade:0 3px 8px #1d386007,0 1px 2px #1d386008;--r:14px;--mono:Consolas,'SFMono-Regular','Liberation Mono',monospace}
+body{margin:0;color:var(--ink);background:var(--bg);font:15px/1.45 'Segoe UI Variable Text','Segoe UI',system-ui,sans-serif}
+button,input,select{font:inherit;color:inherit;min-width:0}
+button,select{cursor:pointer}
+button{display:inline-flex;align-items:center;justify-content:center;gap:8px;font-size:14px;font-weight:600;line-height:1.3;padding:10px 15px;min-height:40px;background:var(--surface);border:1px solid var(--line);border-radius:8px}
+button:hover{background:var(--soft);border-color:var(--action);color:var(--action)}
+button:active{box-shadow:inset 0 2px 6px #0002}
+:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
+[hidden]{display:none!important}
+svg{flex:none;vertical-align:middle}
+.primary{color:var(--on);background:var(--action);border-color:var(--action);padding:11px 18px;font-size:15px;min-height:44px}
+.primary:hover{background:var(--action);color:var(--on);filter:brightness(.92)}
+.plain{background:none;border-color:transparent;color:var(--sub);padding:8px;min-width:40px}
+header{background:var(--surface);border-bottom:1px solid var(--line)}
+.wrap{width:min(1120px,92%);margin:auto}
+.row,.brand,.access,.state,.actions,.pc,.intro,.tools,.fields,.disk,.tabs{display:flex;align-items:center;gap:10px}
+header .wrap,.intro,.tools,.spread{justify-content:space-between}
+header .wrap{min-height:72px;padding:12px 0;flex-wrap:wrap}
+.brand{font-size:21px;font-weight:700;letter-spacing:-.7px}
+.kicker{display:block;font-size:11px;font-weight:650;letter-spacing:.14em;text-transform:uppercase;color:var(--sub);line-height:1.2}
+.theme{display:flex;gap:2px;padding:3px;background:var(--bg);border:1px solid var(--line);border-radius:8px}
+.theme button{min-height:32px;padding:4px 12px;font-size:13px;background:none;border-color:transparent;color:var(--sub)}
+.theme button[aria-pressed=true]{background:var(--raised);color:var(--action);border-color:var(--accent)}
+.theme-label{font-size:11px;font-weight:650;letter-spacing:.14em;text-transform:uppercase;color:var(--sub)}
+.tools2{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.error{color:var(--danger)}
+.credits{margin:-12px 0 26px;color:var(--sub);font-size:11px}
+.credits .mono{font-family:var(--mono);color:var(--action);word-break:break-all}
+.pc,.access,small,.muted{color:var(--sub);font-size:14px}
+.pc{font-weight:500;gap:9px}
+.intro{margin:38px 0 24px;flex-wrap:wrap}
+h1,h2,h3,p{margin:0}
+h1{font-size:32px;line-height:1.24;letter-spacing:-1.1px;font-weight:650}
+h2{font-size:23px;line-height:1.3;letter-spacing:-.55px;overflow-wrap:anywhere;min-width:0}
+h3{font-size:16px;line-height:1.4;font-weight:640;letter-spacing:-.2px}
+.tools{margin:0 0 16px;flex-wrap:wrap;gap:16px}
+.tabs{gap:4px;flex-wrap:wrap}
+.tabs button{background:transparent;color:var(--sub);border-color:transparent;font-weight:500;gap:8px;padding:8px 13px}
+.tabs button:hover{color:var(--action)}
+.tabs button[aria-pressed=true]{color:var(--action);background:var(--soft);font-weight:650}
+.tabs b{font-size:12px;padding:1px 6px;background:color-mix(in srgb,currentColor 10%,transparent);border-radius:5px}
+.search{display:flex;align-items:center;padding:0 12px;gap:9px;width:263px;border:1px solid var(--line);border-radius:9px;background:var(--surface);color:var(--sub)}
+.search input{border:0;background:transparent;padding:9px 0;color:var(--ink);font-size:14px;outline:none;width:100%;min-height:40px}
+.search:focus-within{outline:2px solid var(--accent)}
+input::placeholder{color:var(--sub);opacity:1}
+.panel{background:var(--surface);border:1px solid var(--line);box-shadow:var(--shade);border-radius:var(--r)}
+.entry{min-width:0;overflow-wrap:anywhere}
+.entry>*{min-width:0}
+.disk{gap:14px}
+.disk div,.details{min-width:0}
+.disk small,.details small{display:block;margin-top:3px;font-size:13px}
+.drive{width:53px;height:auto;flex:none}
+.off .drive{filter:grayscale(.86)}
+[data-theme=dark] .off .drive{--letter:var(--sub)}
+.addr{font:14px/1.5 var(--mono);letter-spacing:-.3px}
+.access{gap:7px}
+.state{width:max-content;max-width:100%;font-size:13px;line-height:1.45;font-weight:600;gap:7px;padding:4px 10px;border-radius:20px;background:var(--bg);color:var(--sub)}
+.state:before,#total:before{content:'';width:7px;height:7px;flex:none;border-radius:50%;background:currentColor}
+.on .state{color:var(--green);background:var(--pale)}
+.actions{justify-content:flex-end;gap:6px;flex-wrap:wrap}
+.toggle{min-width:112px;color:var(--ink)}
+.off .toggle{background:var(--soft);border-color:transparent;color:var(--action)}
+.off .toggle:hover{border-color:var(--action)}
+#total{display:flex;align-items:center;gap:9px}
+#total:before{background:var(--green)}
+footer{display:flex;align-items:center;gap:10px;justify-content:space-between;margin:18px 0 26px;color:var(--sub);font-size:13px;flex-wrap:wrap}
+.empty{padding:42px 18px;text-align:center;grid-column:1/-1}
+.empty button{margin-top:14px}
+dialog{background:var(--surface);color:var(--ink);padding:0;border:1px solid var(--line);border-radius:18px;box-shadow:0 20px 70px #08163238;width:min(528px,94%);max-height:94dvh}
+dialog::backdrop{background:var(--scrim,#05040eb8)}
+form{padding:24px 28px}
+form .spread{margin-bottom:20px}
+.fields{align-items:flex-start;gap:14px;margin-bottom:15px}
+.fields>label{flex:1;min-width:0}
+.fields .short{max-width:108px}
+form label,legend{display:block;font-weight:650;font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--sub)}
+form input:not([type=checkbox]),select{color:var(--ink);letter-spacing:0;text-transform:none;display:block;background:var(--surface);width:100%;border:1px solid var(--border);border-radius:7px;min-height:41px;margin-top:6px;padding:8px 11px;font-size:15px;font-weight:400}
+form input[readonly]{background:var(--bg);color:var(--sub)}
+fieldset{margin:20px 0 0;border:none;padding:17px 0 0;min-width:0;border-top:1px solid var(--line)}
+legend{padding:0 10px 0 0}
+.methods{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:4px;margin-bottom:15px;display:flex;gap:4px}
+.methods button{flex:1;background:none;color:var(--sub);border-color:transparent;padding:8px 4px;min-height:36px}
+.methods [aria-pressed=true]{background:var(--surface);color:var(--action);box-shadow:var(--shade);border-color:var(--line)}
+form p,form small{display:block;color:var(--sub);font-size:13px;margin-top:8px;overflow-wrap:anywhere}
+form .check{display:flex;align-items:center;gap:9px;font-weight:500;margin:10px 0;font-size:14px;letter-spacing:0;text-transform:none;color:var(--ink)}
+input[type=checkbox]{accent-color:var(--action);margin:0;width:17px;height:17px;flex-shrink:0}
+.file{align-items:end;flex-wrap:wrap}
+.file label{flex:1;min-width:min(100%,170px)}
+.file button{min-height:41px}
+.end{margin-top:23px;display:flex;justify-content:flex-end;gap:10px;flex-wrap:wrap}
+.notice{background:var(--soft);padding:10px 12px;border-radius:8px;color:var(--ink);margin:0 0 16px}
+#message{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--surface);border-radius:10px;box-shadow:var(--shade);padding:12px 18px;max-width:92vw;width:max-content;overflow-wrap:anywhere;pointer-events:none;z-index:2}
+#message:empty{display:none}
+
+:root,[data-theme=dark]{--warn:#ffcf5c;--warn-bg:#3d3414;color-scheme:dark;--bg:#111021;--surface:#1a1830;--raised:#232042;--ink:#eeebff;--sub:#aaa6cf;--line:#3a3566;--border:#7a74b0;--soft:#2b2556;--action:#b4ff41;--on:#0b0a18;--accent:#9d6bff;--green:#b4ff41;--pale:#1f3a16;--danger:#ff7a70;--danger-bg:#401a22;--drive-light:#4a3f94;--drive-mid:#2a2457;--drive-base:#1f1b40;--letter:#b4ff41;--led:#b4ff41;--shade:0 3px 10px #0006;--scrim:#05040eb8}
+[data-theme=light]{color-scheme:light;--warn:#8a5a00;--warn-bg:#fff0cc;--bg:#f1f3fb;--surface:#fbfcff;--raised:#e9ecf9;--ink:#1c1b4b;--sub:#51527a;--line:#d3d6ec;--border:#7f82a8;--soft:#e8e3ff;--action:#5b34d6;--on:#fff;--accent:#5b34d6;--green:#0a6b43;--pale:#d9f3e4;--danger:#b3261e;--danger-bg:#fde6e3;--drive-light:#9769ee;--drive-mid:#532aaf;--drive-base:#5434a9;--letter:#fff;--led:#83ffd0;--shade:0 3px 8px #1c1b4b14;--scrim:#1c1b4b73}
+header .wrap{min-height:62px}.intro{margin:24px 0 18px}h1{font-size:28px}.split{display:grid;grid-template-columns:1fr 1.04fr;align-items:start;gap:22px}
+#list{display:grid;gap:10px}.entry{background:var(--surface);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shade);padding:15px 16px;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:9px;align-items:center}
+.entry.current{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent);background:var(--raised)}
+.entry.current .edit{color:var(--action);background:var(--soft)}
+.disk{gap:11px}.drive{width:46px}.disk small{font:13px var(--mono);margin-top:4px}.state{margin-left:57px;grid-area:2/1}.actions{grid-area:1/2/3/3}.toggle{min-width:101px;padding-inline:10px}.toggle svg{display:none}
+#editor{position:sticky;top:12px}form{padding:22px 25px}form .spread{margin-bottom:14px}.notice{margin-bottom:12px}.fields{margin-bottom:12px}fieldset{margin-top:16px;padding-top:12px}.end{margin-top:18px}
+@media(max-width:1050px){.split{grid-template-columns:minmax(0,.85fr) minmax(0,1fr);gap:16px}.actions{grid-area:2/1/3/3;justify-content:space-between}.state{grid-area:1/2;margin:0}.toggle{flex:1}.entry{padding:12px}.toggle svg{display:block}.drive{width:40px}#editor{position:static}}
+@media(max-width:830px){.split{grid-template-columns:100%}.entry{grid-template-columns:minmax(0,1fr) auto auto}.actions{grid-area:1/3}.toggle{flex:auto}.state{grid-area:1/2}}
+@media(max-width:635px){.entry{grid-template-columns:minmax(0,1fr) auto}.actions{grid-area:2/1/3/3}.toggle{flex:1}.state{grid-area:1/2}}
+@media(max-width:640px){.wrap{width:92%}.intro{margin:22px 0 18px}h1{font-size:26px}.pc{font-size:13px}.search{width:100%}.tabs{gap:0}.tabs button{padding:8px;gap:4px;font-size:13px}form{padding:19px}.methods button{flex-wrap:wrap}.fields{gap:10px}button{min-height:44px}.actions{gap:8px}.drive{width:44px}footer{margin-bottom:54px}}
+@media(max-width:430px){.fields{display:block}.fields .short{max-width:none}.fields>label+label{margin-top:12px}.tabs b{display:none}.intro .primary{padding:10px 12px}.disk{gap:9px}.end button{flex:auto}}
+
+html,body{height:100%}body{display:flex;flex-direction:column;overflow:hidden}
+header{flex:none}main.wrap{flex:1;min-height:0;display:flex;flex-direction:column}
+.intro,footer{flex:none}.split{flex:1;min-height:0;align-items:stretch;grid-template-rows:minmax(0,1fr)}
+#list{overflow:auto;align-content:start;padding:4px 8px 6px 2px;min-height:0}#editor{overflow:visible;position:static;min-height:0}
+.entry{grid-template-columns:auto minmax(0,1fr) auto;gap:8px 16px;padding:12px 16px;align-items:center}.entry .note{grid-column:1/-1;display:grid;gap:6px;justify-items:start}.entry .info{min-width:0}.entry h3{overflow-wrap:anywhere}
+.entry .addr{display:block;margin-top:4px;color:var(--action);font:13px/1.45 var(--mono);letter-spacing:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.actions{grid-area:auto;justify-content:flex-end;flex-wrap:nowrap;gap:8px}.state{grid-area:auto;margin:8px 0 0;max-width:100%;border:1px solid currentColor}
+.state.warn{color:var(--warn);background:var(--warn-bg)}.state.bad{color:var(--danger);background:var(--danger-bg)}
+.drive{width:58px}.entry.off .drive{filter:none}
+.ib{position:relative;width:40px;height:40px;min-height:40px;padding:0;border-radius:8px;background:var(--soft);border-color:transparent;color:var(--action)}
+.ib.unmount{background:var(--surface);border-color:var(--border);color:var(--ink)}.ib.edit{background:none;color:var(--sub)}
+.ib.primary{background:var(--action);color:var(--on)}.ib.edit[aria-pressed=true]{background:var(--raised);border-color:var(--accent);color:var(--action)}
+.ib:hover,.ib:focus-visible{background:var(--soft);border-color:var(--action);color:var(--action)}.ib.primary:hover{background:var(--action);color:var(--on)}
+.ib[data-tip]:hover:after,.ib[data-tip]:focus-visible:after{content:attr(data-tip);position:absolute;top:calc(100% + 6px);right:0;z-index:3;width:max-content;max-width:260px;padding:5px 10px;background:var(--surface);color:var(--ink);border:1px solid var(--accent);border-radius:6px;box-shadow:var(--shade);font-size:13px;font-weight:500;white-space:normal;text-align:left;pointer-events:none}
+.ack{gap:8px;padding:0 14px;height:48px}.ack svg{display:block}
+.intro h1+.ib,.intro .ib.primary{width:48px;height:48px}.lang{margin-left:4px}
+.cta{width:132px;height:132px;border-radius:28px;background:var(--action);color:var(--on);border-color:var(--action);position:relative}
+.cta:hover{background:var(--action);color:var(--on);filter:brightness(.92)}
+#welcome{flex:1;display:grid;place-items:center}main:not(.first-run) #welcome{display:none}
+main.first-run .intro,main.first-run .split,main.first-run footer .tot{display:none}
+main.first-edit .intro,main.first-edit #list{display:none}main.first-edit .split{grid-template-columns:minmax(0,560px);justify-content:center}
+.ib.plain{background:none;color:var(--sub)}.ib.plain:hover,.ib.plain:focus-visible{background:var(--soft);color:var(--action)}
+.demo{min-height:32px;padding:4px 10px;font-size:13px}
+#lic{width:min(760px,94%);max-height:90dvh}#lic .box{padding:22px 25px;display:flex;flex-direction:column;gap:14px;max-height:88dvh}
+#lic .lic-body{overflow:auto;min-height:0;padding-right:12px;display:grid;gap:10px}#lic h2{margin:0}#lic h3{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--sub);margin-top:6px}
+#lic .mono,#lic td:first-child,#lic td:nth-child(2){font-family:var(--mono);font-size:13px}#lic .mono{color:var(--action);word-break:break-all}
+#lic table{border-collapse:collapse;width:100%}#lic td{padding:3px 8px 3px 0;vertical-align:top;font-size:13px}#lic td:last-child{color:var(--action)}
+@media(max-width:830px){body{overflow:auto;height:auto}main.wrap{display:block}.split{display:grid;grid-template-rows:none}#list{max-height:60dvh}}
+</style>
+<header><div class="wrap row"><div class="brand"><svg width="38" height="38" viewBox="0 0 38 38" aria-hidden="true"><path d="M9 1.5h27.5v27L28 37H1.5V9z" fill="var(--bg)" stroke="var(--accent)" stroke-width="2.4" stroke-linejoin="round"/><path d="M11 27V11l15 16V11" transform="skewX(-8) translate(3 0)" fill="none" stroke="var(--ink)" stroke-width="3.6" stroke-linejoin="round"/><circle cx="8" cy="31" r="1.6" fill="var(--led)"/><path d="M22 31.5h8" stroke="var(--sub)" stroke-width="2" stroke-linecap="round"/></svg><span>NetDisk<small class="kicker" data-t="tagline"></small></span></div><div class="tools2"><span class="theme-label" id="langLabel" data-t="language"></span><div class="theme" role="group" aria-labelledby="langLabel"><button type="button" data-lang-set="en" aria-pressed="true">English</button><button type="button" data-lang-set="es" aria-pressed="false">Español</button></div><span class="theme-label" id="themeLabel" data-t="theme"></span><div class="theme" role="group" aria-labelledby="themeLabel"><button type="button" data-theme-set="light" aria-pressed="false" data-t="light"></button><button type="button" data-theme-set="dark" aria-pressed="true" data-t="dark"></button></div><button type="button" class="ib plain" id="openLic" data-tt="licenses"><span data-icon="licenses"></span></button></div></div></header>
+<main class="wrap">
+<div class="intro"><h1 data-t="myDisks"></h1><button class="ib primary" id="create" data-tt="create"><span data-icon="plus"></span></button></div>
+<section id="welcome"><button class="ib cta" id="first" data-tt="first"><span data-icon="plus" data-size="64"></span></button></section>
+<div class="split"><section id="list" data-tl="list"></section><section class="panel" id="editor" aria-labelledby="editorTitle"></section></div>
+<footer><span id="total" class="tot"></span><span><span data-t="proto"></span> <button type="button" class="demo" id="demo"></button></span></footer>
+</main>
+<dialog id="lic" aria-labelledby="licTitle"></dialog>
+<dialog id="prompt" aria-labelledby="formTitle"></dialog><div role="status" id="message"></div>
+<script>
+const $=s=>document.querySelector(s);
+const icons={plus:'M12 5v14 M5 12h14',edit:'m4 16 12-12a2.8 2.8 0 0 1 4 4L8 20l-5 1z M14 6l4 4',key:'M21 7.5a5 5 0 0 1-6.7 4.7L10 16v2H7v3H3v-4l8.4-8.1A5 5 0 1 1 21 7.5z M17 6.5h.2',lock:'M5 10h14v11H5z M8 10V7a4 4 0 0 1 8 0v3 M12 14v3',close:'M6 6l12 12M6 18 18 6',eject:'m4 14 8-10 8 10z M4 19h16',mount:'M12 3v12 M6 9l6 6 6-6 M4 16v4h16v-4',folder:'M3 6V4h7l2 3h9v12H3z M3 11h18',reconnect:'M20 11a8 8 0 1 0-2.3 5.7 M20 4v7h-7',licenses:'M6 3h9l4 4v14H6z M14 3v5h5 M9 13h7 M9 17h6'};
+function icon(k,n=18){return `<svg aria-hidden="true" width="${n}" height="${n}" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="${icons[k]}"/></svg>`}
+// English is the default, Spanish the second language; every text below has both.
+const T={
+en:{tagline:'SSH · SFTP drives',language:'Language',theme:'Theme',light:'Light',dark:'Dark',licenses:'Licenses',myDisks:'My disks',create:'Create disk',first:'Create your first disk: mount a folder from an SSH server as a Windows drive',list:'SSH disks',proto:'Prototype · Sample data',demoEmpty:'Preview empty state',demoFull:'Restore sample disks',total:'{0} of {1} disks mounted',mount:'Mount',unmount:'Unmount',edit:'Edit',reconnect:'Reconnect',lost:'Disconnected · {0}: no connection to the server',card:'{0} ({1}:)',mountTitle:'Mount {0} ({1}:)',sshPass:'SSH password',promptHint:'Sample password. It will be requested at every mount and will not be saved.',cancel:'Cancel',close:'Close',changes:'Changes apply after you unmount the disk and mount it again.',createDisk:'Create disk',editDisk:'Edit disk',save:'Save changes',name:'Name',nameEx:'e.g. Projects',drive:'Drive',server:'Server (IP)',port:'Port',user:'SSH user',folder:'Remote folder',folderTip:'The path must start with /',auth:'Authentication',password:'Password',pk:'Private key',savePass:'Save password in Windows',pkPath:'Private key path',pick:'Select a file',browse:'Browse…',pkNote:'Only the path is saved, not the file’s contents.',pkPicked:'Sample file selected.',pkNeeded:'Select a private key with Browse.',hintSaved:'Sample password. The app uses Windows Credential Manager.',hintAsk:'You will be asked for the password each time you mount this disk.',noLetters:'No drive letters are available.',mounted:'Mounted',unmounted:'Unmounted',created:'Disk created',saved:'Changes saved',lightOn:'Light theme',darkOn:'Dark theme',langOn:'English',
+licIntro:'NetDisk’s original source is licensed under GPL-3.0-only (GNU General Public License version 3 only, not “or later”). No WinFsp-specific exception is granted.',licWinfsp:'NetDisk uses WinFsp through the winfsp-rs bindings, which are licensed GPLv3:',licDeps:'Direct dependencies',licNote:'Version locked in Cargo.lock and license declared by that crate version. Transitive dependencies are not listed.',licGpl:'GNU General Public License, version 3',licFull:'The application shows the complete GPLv3 text from the LICENSE file here.'},
+es:{tagline:'Unidades SSH · SFTP',language:'Idioma',theme:'Tema',light:'Claro',dark:'Oscuro',licenses:'Licencias',myDisks:'Mis discos',create:'Crear disco',first:'Crea tu primer disco: monta una carpeta de un servidor SSH como unidad de Windows',list:'Discos SSH',proto:'Prototipo · Datos de ejemplo',demoEmpty:'Ver estado vacío',demoFull:'Restaurar discos de ejemplo',total:'{0} de {1} discos montados',mount:'Montar',unmount:'Desmontar',edit:'Editar',reconnect:'Reconectar',lost:'Desconectado · {0}: sin conexión con el servidor',card:'{0} ({1}:)',mountTitle:'Montar {0} ({1}:)',sshPass:'Contraseña SSH',promptHint:'Contraseña de ejemplo. Se solicitará en cada montaje y no se guardará.',cancel:'Cancelar',close:'Cerrar',changes:'Los cambios se aplicarán al desmontar el disco y volver a montarlo.',createDisk:'Crear disco',editDisk:'Editar disco',save:'Guardar cambios',name:'Nombre',nameEx:'Ej. Proyectos',drive:'Unidad',server:'Servidor (IP)',port:'Puerto',user:'Usuario SSH',folder:'Carpeta remota',folderTip:'La ruta debe empezar por /',auth:'Autenticación',password:'Contraseña',pk:'Clave privada',savePass:'Guardar contraseña en Windows',pkPath:'Ruta de la clave privada',pick:'Selecciona un archivo',browse:'Examinar…',pkNote:'Solo se guarda la ruta, no el contenido del archivo.',pkPicked:'Archivo de ejemplo seleccionado.',pkNeeded:'Selecciona una clave privada con Examinar.',hintSaved:'Contraseña de ejemplo. La aplicación usa el Administrador de credenciales de Windows.',hintAsk:'Se pedirá la contraseña cada vez que montes este disco.',noLetters:'No quedan letras de unidad disponibles.',mounted:'Montado',unmounted:'Desmontado',created:'Disco creado',saved:'Cambios guardados',lightOn:'Tema claro',darkOn:'Tema oscuro',langOn:'Español',
+licIntro:'El código original de NetDisk se licencia bajo GPL-3.0-only (Licencia Pública General de GNU versión 3 únicamente, no «o posterior»). No se concede ninguna excepción específica para WinFsp.',licWinfsp:'NetDisk usa WinFsp mediante los bindings winfsp-rs, licenciados GPLv3:',licDeps:'Dependencias directas',licNote:'Versión fijada en Cargo.lock y licencia declarada por esa versión del crate. No se listan las dependencias transitivas.',licGpl:'Licencia Pública General de GNU, versión 3',licFull:'La aplicación muestra aquí el texto completo de la GPLv3 del archivo LICENSE.'}};
+let lang='en';
+const t=(k,...a)=>T[lang][k].replace(/\{(\d)\}/g,(_,i)=>a[i]);
+// Same data as the application's licenses window (locked versions, declared licenses).
+const crates=[['winfsp','0.13.2+winfsp-2.1','GPL-3.0'],['winfsp-sys','0.12.1+winfsp-2.1','GPL-3.0'],['iced','0.13.1','MIT'],['tiny-skia','0.11.4','BSD-3-Clause'],['rfd','0.15.4','MIT'],['russh','0.66.1','Apache-2.0'],['russh-sftp','4.0.0','Apache-2.0'],['tokio','1.54.1','MIT'],['futures-util','0.3.34','MIT OR Apache-2.0'],['serde','1.0.230','MIT OR Apache-2.0'],['serde_json','1.0.157','MIT OR Apache-2.0'],['widestring','1.2.1','MIT OR Apache-2.0'],['windows-sys','0.61.2','MIT OR Apache-2.0'],['zeroize','1.9.2','Apache-2.0 OR MIT']];
+function esc(s){return String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')}
+const sample=String.raw`C:\Ejemplo\unidad-demo`;
+let disks=[
+ ['Proyectos','P','192.168.1.24','22','dev','/srv/proyectos','key',true],
+ ['Multimedia','M','192.168.1.50','22','media','/mnt/multimedia','saved',true],
+ ['Copias de seguridad','B','10.0.0.12','2222','backup','/datos/copias/semanales/historico-de-archivos-muy-largo','ask',false],
+ ['Documentos','D','192.168.1.32','22','equipo','/home/equipo/docs','key',false],
+ ['Laboratorio','L','10.0.0.86','2200','lab','/opt/lab','ask',false],
+ ['Archivo','A','10.0.0.20','22','archivo','/srv/archivo','saved',true,true],
+ ['Pruebas','T','10.0.0.31','22','qa','/srv/pruebas','ask',false],
+ ['Edición','E','10.0.0.32','22','video','/srv/edicion','key',false]
+].map(([name,letter,host,port,user,path,auth,on,lost])=>({name,letter,host,port,user,path,auth,on,lost:!!lost,pkfile:auth==='key'?sample:''}));
+const parked=[];
+const list=$('#list'),modal=$('#prompt'),editor=$('#editor'),lic=$('#lic');
+let selected=0,timer,creating=false;
+function announce(text){clearTimeout(timer);$('#message').textContent=text;timer=setTimeout(()=>$('#message').textContent='',2900)}
+function ib(cls,ic,label,attrs=''){return `<button class="ib ${cls}" ${attrs} data-tip="${esc(label)}" aria-label="${esc(label)}">${icon(ic,24)}</button>`}
+function drive(d,i){return `<svg class="drive" viewBox="0 0 64 54" aria-hidden="true"><defs><linearGradient id="top${i}" x2="0.35" y2="1"><stop stop-color="var(--drive-light,#4882e9)"/><stop offset="1" stop-color="var(--drive-mid,#1549b0)"/></linearGradient></defs><path fill="var(--drive-base,#174bb5)" d="M3 33h58v10q0 7-7 7H10q-7 0-7-7z"/><path fill="url(#top${i})" d="M3 33 11 9q1-5 7-5h28q6 0 7 5l8 24q1 6-6 6H9q-7 0-6-6"/><path d="M14 44h15" stroke="var(--letter,#fff)" stroke-width="2" opacity=".55" stroke-linecap="round"/><circle cx="51" cy="44" r="2.4" fill="${d.on&&!d.lost?'var(--led)':'var(--sub)'}"/><text x="32" y="29" fill="var(--letter,white)" text-anchor="middle" font-size="21" font-weight="700">${d.letter}:</text></svg>`}
+function entry(d,i){
+ const name=esc(d.name),active=d.on||d.lost;
+ // Only name and address: state is the glyph and the button; only exceptions get a line.
+ const note=d.lost?`<span class="state warn">${esc(t('lost',d.letter))}</span>`:'';
+ const reconnect=d.lost?ib('primary','reconnect',t('reconnect'),`data-reconnect="${i}"`):'';
+ const toggle=ib(active?'unmount':'mount',active?'eject':'mount',t(active?'unmount':'mount'),`data-toggle="${i}"`);
+ const edit=ib('edit','edit',t('edit'),`data-edit="${i}" aria-pressed="${selected===i}"`);
+ return `<article class="entry ${d.on?'on':'off'} ${selected===i?'current':''}" aria-label="${name} (${d.letter}:)">${drive(d,i)}<div class="info"><h3>${name}</h3><span class="addr" title="${esc(d.user)}@${esc(d.host)}:${esc(d.port)}${esc(d.path)}">${esc(d.user)}@${esc(d.host)}:${esc(d.port)}${esc(d.path)}</span></div><div class="actions">${reconnect}${toggle}${edit}</div>${note?`<div class="note">${note}</div>`:''}</article>`
+}
+function render(){
+ const mounted=disks.filter(d=>d.on&&!d.lost).length;
+ $('#total').textContent=t('total',mounted,disks.length);
+ $('main').className='wrap'+(disks.length?'':creating?' first-edit':' first-run');
+ list.setAttribute('aria-label',t('list'));
+ list.innerHTML=disks.map(entry).join('');
+ $('#demo').textContent=t(disks.length?'demoEmpty':'demoFull');
+}
+function i18n(){
+ document.documentElement.lang=lang;
+ document.querySelectorAll('[data-t]').forEach(x=>x.textContent=t(x.dataset.t));
+ document.querySelectorAll('[data-tt]').forEach(x=>{x.setAttribute('aria-label',t(x.dataset.tt));x.dataset.tip=t(x.dataset.tt)});
+ document.querySelectorAll('[data-lang-set]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.langSet===lang)));
+ document.querySelectorAll('[data-icon]').forEach(x=>x.innerHTML=icon(x.dataset.icon,Number(x.dataset.size)||24));
+ render();if(disks.length&&!modal.open)editDisk(selected<0?0:selected,false);
+}
+function toggleDisk(i){
+ const d=disks[i];
+ if(!d.on&&d.auth==='ask'){
+  modal.innerHTML=`<form><div class="row spread"><h2 id="formTitle">${esc(t('mountTitle',d.name,d.letter))}</h2><button class="plain" type="button" data-cancel aria-label="${esc(t('close'))}">${icon('close')}</button></div><p class="notice">${esc(d.user)}@${esc(d.host)}:${esc(d.port)}${esc(d.path)}</p><label>${t('sshPass')}<input readonly value="••••••••••" aria-describedby="demo"></label><small id="demo">${t('promptHint')}</small><div class="end"><button type="button" data-cancel>${t('cancel')}</button><button class="primary">${t('mount')}</button></div></form>`;
+  modal.querySelector('form').onsubmit=e=>{e.preventDefault();modal.close();applyMount(i)};
+  modal.showModal();return;
+ }
+ applyMount(i);
+}
+function applyMount(i){const d=disks[i];d.lost=false;d.on=!d.on;const n=editor.querySelector('.notice');if(n)n.hidden=!(d.on&&selected===i);render();$(`[data-toggle="${i}"]`)?.focus();announce(`${t('card',d.name,d.letter)} · ${t(d.on?'mounted':'unmounted')}`)}
+function editDisk(i,focus=true){
+ const fresh=i===-1,d=disks[i]||{name:'',letter:'',host:'',user:'',port:'22',path:'/',auth:'ask',pkfile:''};
+ const letters=Array.from('ZYXWVUTSRQPONMLKJIHGFEDCB').filter(l=>!disks.some((other,j)=>other.letter===l&&j!==i));
+ if(!letters.length){announce(t('noLetters'));return}
+ editor.innerHTML=`<form autocomplete="off">
+ <div class="row spread"><h2 id="editorTitle">${t(fresh?'createDisk':'editDisk')}</h2></div>
+ <p class="notice" ${d.on?'':'hidden'}>${t('changes')}</p>
+ <div class="fields"><label>${t('name')}<input name="label" required pattern=".*\\S.*" placeholder="${esc(t('nameEx'))}" value="${esc(d.name)}"></label><label class="short">${t('drive')}<select name="letter">${letters.map(l=>`<option value="${l}" ${l===d.letter?'selected':''}>${l}:</option>`).join('')}</select></label></div>
+ <div class="fields"><label>${t('server')}<input name="host" required pattern="\\S+" placeholder="192.168.1.24" value="${esc(d.host)}"></label><label class="short">${t('port')}<input name="port" required type="number" min="1" max="65535" value="${esc(d.port)}"></label></div>
+ <div class="fields"><label>${t('user')}<input name="user" required pattern="\\S+" placeholder="dev" value="${esc(d.user)}"></label><label>${t('folder')}<input name="path" required pattern="/.*" title="${esc(t('folderTip'))}" value="${esc(d.path)}"></label></div>
+ <fieldset><legend>${t('auth')}</legend>
+ <div class="methods"><button type="button" data-auth="password">${icon('lock',16)}${t('password')}</button><button type="button" data-auth="key">${icon('key',16)}${t('pk')}</button></div>
+ <div class="password"><label class="check"><input name="save" type="checkbox" ${d.auth==='saved'?'checked':''}>${t('savePass')}</label><label class="saved">${t('sshPass')}<input readonly value="••••••••••"></label><p class="hint"></p></div>
+ <div class="pkrow"><div class="row file"><label>${t('pkPath')}<input readonly name="pkfile" placeholder="${esc(t('pick'))}" value="${esc(d.pkfile)}"></label><button type="button" data-pick>${icon('folder')}${t('browse')}</button></div><p>${t('pkNote')}</p><p role="alert" class="error"></p></div>
+ </fieldset><div class="end"><button type="button" data-cancel>${t('cancel')}</button><button class="primary">${t(fresh?'createDisk':'save')}</button></div></form>`;
+ const form=editor.querySelector('form'),fields=form.elements;
+ let pkMode=d.auth==='key';
+ function method(){
+  form.querySelectorAll('[data-auth]').forEach(b=>b.setAttribute('aria-pressed',String((b.dataset.auth==='key')===pkMode)));
+  form.querySelector('.pkrow').hidden=!pkMode;form.querySelector('.password').hidden=pkMode;
+  form.querySelector('.saved').hidden=!fields.save.checked;
+  form.querySelector('.hint').textContent=t(fields.save.checked?'hintSaved':'hintAsk');
+ }
+ method();fields.save.onchange=method;
+ form.querySelectorAll('[data-auth]').forEach(b=>b.onclick=()=>{pkMode=b.dataset.auth==='key';method()});
+ form.querySelector('[data-pick]').onclick=()=>{fields.pkfile.value=sample;form.querySelector('.error').textContent=t('pkPicked')};
+ form.onsubmit=e=>{
+  e.preventDefault();
+  if(pkMode&&!fields.pkfile.value){form.querySelector('.error').textContent=t('pkNeeded');form.querySelector('[data-pick]').focus();return}
+  const value={name:fields.label.value.trim(),user:fields.user.value,host:fields.host.value,port:fields.port.value,path:fields.path.value,letter:fields.letter.value,auth:pkMode?'key':fields.save.checked?'saved':'ask',pkfile:pkMode?fields.pkfile.value:'',on:!!d.on,lost:!!d.lost};
+  const j=fresh?disks.length:i;disks[j]=value;selected=j;creating=false;render();editDisk(j,false);$(`[data-edit="${j}"]`)?.focus();announce(`${value.name} · ${t(fresh?'created':'saved')}`);
+ };
+ if(focus)fields.label.focus();
+}
+function startCreate(){selected=-1;creating=!disks.length;render();editDisk(-1)}
+$('#create').onclick=startCreate;$('#first').onclick=startCreate;
+$('#demo').onclick=()=>{if(disks.length)parked.splice(0,parked.length,...disks.splice(0));else disks.push(...parked);creating=false;selected=0;render();if(disks.length)editDisk(0,false);else editor.innerHTML=''};
+$('#openLic').onclick=()=>{
+ lic.innerHTML=`<div class="box"><div class="row spread"><h2 id="licTitle">${t('licenses')}</h2><button type="button" data-lic-close>${t('close')}</button></div><div class="lic-body" tabindex="0"><h3>NetDisk</h3><p>${t('licIntro')}</p><h3>WinFsp</h3><p>WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos</p><p class="mono">https://github.com/winfsp/winfsp</p><p>${t('licWinfsp')}</p><p class="mono">https://github.com/SnowflakePowered/winfsp-rs</p><h3>${t('licDeps')}</h3><small>${t('licNote')}</small><table>${crates.map(c=>`<tr><td>${c[0]}</td><td>${c[1]}</td><td>${c[2]}</td></tr>`).join('')}</table><h3>${t('licGpl')}</h3><small>${t('licFull')}</small></div></div>`;
+ lic.showModal();
+};
+document.addEventListener('click',e=>{
+ const b=e.target.closest('button');if(!b)return;
+ if(b.hasAttribute('data-lic-close'))lic.close();
+ if(b.hasAttribute('data-cancel')){if(modal.open)modal.close();else if(!disks.length){creating=false;editor.innerHTML='';render();$('#first').focus()}else{if(selected<0)selected=0;render();editDisk(selected,false);$(`[data-edit="${selected}"]`)?.focus()}}
+ if(b.hasAttribute('data-edit')){selected=Number(b.dataset.edit);render();editDisk(selected)}
+ if(b.hasAttribute('data-toggle'))toggleDisk(Number(b.dataset.toggle));
+ if(b.hasAttribute('data-reconnect')){const d=disks[Number(b.dataset.reconnect)];d.lost=false;d.on=true;render();announce(`${t('card',d.name,d.letter)} · ${t('mounted')}`)}
+});
+function setTheme(x){document.documentElement.dataset.theme=x;document.querySelectorAll('[data-theme-set]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.themeSet===x)));try{localStorage.setItem('netdisk-theme',x)}catch{}}
+document.querySelectorAll('[data-theme-set]').forEach(b=>b.onclick=()=>{setTheme(b.dataset.themeSet);announce(t(b.dataset.themeSet==='light'?'lightOn':'darkOn'));b.focus()});
+document.querySelectorAll('[data-lang-set]').forEach(b=>b.onclick=()=>{lang=b.dataset.langSet;try{localStorage.setItem('netdisk-lang',lang)}catch{}i18n();announce(t('langOn'));b.focus()});
+let saved='dark';try{saved=localStorage.getItem('netdisk-theme')==='light'?'light':'dark';lang=localStorage.getItem('netdisk-lang')==='es'?'es':'en'}catch{}
+setTheme(saved);i18n();
+</script></html>
