@@ -3244,3 +3244,51 @@ fn native_confirmation_dialog_answers_no_when_declined() {
     assert_eq!(q.title, "NetDisk - Unmount");
     assert!(!confirm(&q), "the dialog was not declined");
 }
+
+#[test]
+fn a_duplicate_session_end_does_not_return_before_the_first_release_finishes() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    static GATE: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
+    static RELEASED: AtomicBool = AtomicBool::new(false);
+    struct Disk;
+    impl Mount for Disk {
+        fn release(self: Box<Self>) -> Teardown {
+            let gate = GATE.lock().unwrap().take().unwrap();
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            RELEASED.store(true, Ordering::SeqCst);
+            Teardown::Released
+        }
+    }
+
+    let (open, gate) = mpsc::channel();
+    *GATE.lock().unwrap() = Some(gate);
+    let session = Session::default();
+    let mounted = block_on(mount_off_ui(
+        session.clone(),
+        |_, _, _| Ok(Box::new(Disk)),
+        stored(&saved("A", 'P')),
+        None,
+        None,
+        Language::English,
+    ));
+    assert!(matches!(mounted, Outcome::Mounted(_)));
+    let (s1, s2) = (session.clone(), session.clone());
+    let first = thread::spawn(move || s1.end());
+    while !session.ending() {
+        thread::yield_now();
+    }
+    let second = thread::spawn(move || {
+        s2.end();
+        RELEASED.load(Ordering::SeqCst)
+    });
+    thread::sleep(Duration::from_millis(200));
+    assert!(!second.is_finished() && !first.is_finished());
+    open.send(()).unwrap();
+    first.join().unwrap();
+    assert!(
+        second.join().unwrap(),
+        "duplicate end() returned before release finished"
+    );
+}
